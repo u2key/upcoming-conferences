@@ -87,6 +87,84 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+/* ---------- LAN login ---------- */
+
+// Set on a computer once someone logs in there with the LAN button. Only such
+// computers try to log in automatically: a public visitor's browser never
+// contacts the LAN, so it never sees a local network permission prompt.
+const LAN_DEVICE_KEY = 'uc-lan-device';
+// Set in a tab after logging out there, so it doesn't log straight back in
+const LAN_AUTO_OFF_KEY = 'uc-lan-auto-off';
+
+function storageGet(storage, key) {
+  try {
+    return window[storage].getItem(key);
+  } catch {
+    return null; // storage can be refused, such as in a sandboxed iframe
+  }
+}
+
+function storageSet(storage, key, value) {
+  try {
+    if (value === null) window[storage].removeItem(key);
+    else window[storage].setItem(key, value);
+  } catch {
+    // nothing to remember then
+  }
+}
+
+const isLanDevice = () => storageGet('localStorage', LAN_DEVICE_KEY) === '1';
+const markLanDevice = () => storageSet('localStorage', LAN_DEVICE_KEY, '1');
+const forgetLanDevice = () => storageSet('localStorage', LAN_DEVICE_KEY, null);
+const pauseLanAutoLogin = () => storageSet('sessionStorage', LAN_AUTO_OFF_KEY, '1');
+
+/**
+ * Log in by LAN signature: get a one-time challenge from this site, have the
+ * signer that only the LAN can reach sign it, and send the signature back.
+ * Throws an Error whose message can be shown to the user.
+ */
+async function lanLoginFlow(signerTimeoutMs = 8000) {
+  const { api } = window.UCApi;
+  const config = await api('/api/auth/lan-login');
+  if (!config.enabled) throw new Error('LAN内ログインは設定されていません');
+  const { challenge } = await api('/api/auth/lan-login/challenge', { method: 'POST' });
+  let signature;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), signerTimeoutMs);
+    // text/plain keeps this a simple request, with no CORS preflight
+    const res = await fetch(config.url, {
+      method: 'POST',
+      body: challenge,
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(String(res.status));
+    signature = (await res.text()).trim();
+  } catch {
+    throw new Error('LAN内サーバに接続できませんでした。LAN内の端末からアクセスしているか確認してください。');
+  }
+  await api('/api/auth/lan-login', { method: 'POST', body: { signature } });
+}
+
+/**
+ * On a LAN computer with no session, log in quietly before the page renders.
+ * Gives up fast and silently, such as on a laptop taken home.
+ */
+async function tryAutoLanLogin() {
+  if (!isLanDevice() || storageGet('sessionStorage', LAN_AUTO_OFF_KEY) === '1') return null;
+  if (window.self !== window.top) return null; // embeds can't keep the session
+  if (document.getElementById('login-form') || document.getElementById('register-form')) return null;
+  try {
+    await lanLoginFlow(2500);
+    return await window.UCApi.getMe();
+  } catch {
+    return null;
+  }
+}
+
 const THEME_BUTTON = '<button type="button" class="btn btn-ghost btn-sm" id="btn-theme"></button>';
 
 /** Labelled with what a click switches to. */
@@ -116,6 +194,7 @@ async function renderNavAuth() {
   } catch {
     user = null;
   }
+  if (!user) user = await tryAutoLanLogin();
 
   if (!user) {
     document.body.dataset.role = 'viewer';
@@ -159,6 +238,7 @@ async function renderNavAuth() {
       } catch {
         /* ignore */
       }
+      pauseLanAutoLogin();
       location.href = '/';
     });
   }
@@ -187,5 +267,10 @@ window.UCCommon = {
   escapeHtml,
   renderNavAuth,
   closeOnBackdropClick,
+  lanLoginFlow,
+  isLanDevice,
+  markLanDevice,
+  forgetLanDevice,
+  pauseLanAutoLogin,
 };
 })();

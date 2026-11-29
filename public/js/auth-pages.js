@@ -8,6 +8,7 @@ async function setupLogin() {
   const form = document.getElementById('login-form');
   if (!form) return;
   document.getElementById('auto-login-note').hidden = !(current && current.lanLogin);
+  setupLanLogin(current);
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -31,11 +32,9 @@ async function setupLogin() {
   });
 }
 
-/**
- * Offer LAN login: get a one-time challenge from this site, have the signer that
- * only the LAN can reach sign it, and send the signature back.
- */
-async function setupLanLogin() {
+/** Offer LAN login, and turning automatic login off on this computer. */
+async function setupLanLogin(current) {
+  const { lanLoginFlow, isLanDevice, markLanDevice, forgetLanDevice, pauseLanAutoLogin } = window.UCCommon;
   const box = document.getElementById('lan-login');
   if (!box) return;
   let config;
@@ -47,45 +46,34 @@ async function setupLanLogin() {
   if (!config.enabled) return;
   box.hidden = false;
   const button = document.getElementById('btn-lan-login');
+  const stopButton = document.getElementById('btn-lan-forget');
   const errEl = document.getElementById('lan-login-error');
+  stopButton.hidden = !isLanDevice();
+
   button.addEventListener('click', async () => {
     errEl.textContent = '';
     button.disabled = true;
-    const stop = (text) => {
-      errEl.textContent = text;
-      button.disabled = false;
-    };
-    let challenge;
     try {
-      ({ challenge } = await api('/api/auth/lan-login/challenge', { method: 'POST' }));
-    } catch (err) {
-      return stop(err.message);
-    }
-    let signature;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      // text/plain keeps this a simple request, with no CORS preflight
-      const res = await fetch(config.url, {
-        method: 'POST',
-        body: challenge,
-        credentials: 'omit',
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!res.ok) throw new Error(String(res.status));
-      signature = (await res.text()).trim();
-    } catch {
-      return stop('LAN内サーバに接続できませんでした。LAN内の端末からアクセスしているか確認してください。');
-    }
-    try {
-      await api('/api/auth/lan-login', { method: 'POST', body: { signature } });
+      await lanLoginFlow();
+      markLanDevice(); // from now on this computer logs in by itself
       location.href = '/';
     } catch (err) {
       errEl.textContent = err.message;
       button.disabled = false;
     }
+  });
+
+  stopButton.addEventListener('click', async () => {
+    forgetLanDevice();
+    pauseLanAutoLogin();
+    if (current && current.lanLogin) {
+      try {
+        await api('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // the session ends within 12 hours anyway
+      }
+    }
+    location.href = '/';
   });
 }
 
@@ -166,10 +154,7 @@ async function setupChangePassword() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  if (document.getElementById('login-form')) {
-    setupLogin();
-    setupLanLogin();
-  }
+  if (document.getElementById('login-form')) setupLogin();
   if (document.getElementById('register-form')) setupRegister();
   if (document.getElementById('change-password-form')) setupChangePassword();
 });
