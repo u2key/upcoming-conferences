@@ -30,7 +30,10 @@ async function setupLogin() {
   });
 }
 
-/** Offer LAN login: the browser fetches the credential from a URL only the LAN can reach. */
+/**
+ * Offer LAN login: get a one-time challenge from this site, have the signer that
+ * only the LAN can reach sign it, and send the signature back.
+ */
 async function setupLanLogin() {
   const box = document.getElementById('lan-login');
   if (!box) return;
@@ -47,22 +50,36 @@ async function setupLanLogin() {
   button.addEventListener('click', async () => {
     errEl.textContent = '';
     button.disabled = true;
-    let token;
+    const stop = (text) => {
+      errEl.textContent = text;
+      button.disabled = false;
+    };
+    let challenge;
+    try {
+      ({ challenge } = await api('/api/auth/lan-login/challenge', { method: 'POST' }));
+    } catch (err) {
+      return stop(err.message);
+    }
+    let signature;
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(config.url, { credentials: 'omit', cache: 'no-store', signal: controller.signal });
+      // text/plain keeps this a simple request, with no CORS preflight
+      const res = await fetch(config.url, {
+        method: 'POST',
+        body: challenge,
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
       clearTimeout(timer);
       if (!res.ok) throw new Error(String(res.status));
-      token = (await res.text()).trim();
+      signature = (await res.text()).trim();
     } catch {
-      errEl.textContent =
-        'LAN内の認証情報を取得できませんでした。LAN内の端末からアクセスしているか確認してください。';
-      button.disabled = false;
-      return;
+      return stop('LAN内サーバに接続できませんでした。LAN内の端末からアクセスしているか確認してください。');
     }
     try {
-      await api('/api/auth/lan-login', { method: 'POST', body: { token } });
+      await api('/api/auth/lan-login', { method: 'POST', body: { signature } });
       location.href = '/';
     } catch (err) {
       errEl.textContent = err.message;

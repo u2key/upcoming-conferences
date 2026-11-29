@@ -94,15 +94,17 @@ CREATE TABLE IF NOT EXISTS notification_runs (
   FOREIGN KEY (triggered_by) REFERENCES users(id)
 );
 
--- the credential for logging in from inside a LAN without a password (at most one)
+-- the signer for logging in from inside a LAN without a password (at most one)
 CREATE TABLE IF NOT EXISTS lan_login (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  -- changes on every issue, so sessions from an earlier credential can be ended
+  -- changes on every issue, so sessions from an earlier signer can be ended
   credential_id TEXT NOT NULL,
   user_id INTEGER NOT NULL,
-  -- SHA-256 of the token; the token itself is never stored
-  token_hash TEXT NOT NULL,
-  cred_url TEXT NOT NULL,
+  -- Ed25519 public key (JWK "x"); the private key exists only in the signer's code
+  public_key TEXT NOT NULL,
+  runtime TEXT NOT NULL CHECK (runtime IN ('php', 'node')),
+  signer_url TEXT NOT NULL,
+  allowed_cidrs TEXT NOT NULL DEFAULT '',
   issued_by INTEGER,
   issued_at TEXT NOT NULL DEFAULT (datetime('now')),
   last_used_at TEXT,

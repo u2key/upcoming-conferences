@@ -34,11 +34,21 @@ router.get('/lan-login', (_req, res) => {
   }
 });
 
-/** POST /api/auth/lan-login — body: { token } as fetched from the LAN-only URL */
+/** POST /api/auth/lan-login/challenge — a one-time challenge for this browser session to have signed */
+router.post('/lan-login/challenge', (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    res.json({ challenge: lanLogin.createChallenge(req.session) });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/** POST /api/auth/lan-login — body: { signature } from the LAN signer, over this session's challenge */
 router.post('/lan-login', (req, res) => {
   let result;
   try {
-    result = lanLogin.login((req.body || {}).token);
+    result = lanLogin.login(req.session, (req.body || {}).signature);
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message });
   }
@@ -47,6 +57,7 @@ router.post('/lan-login', (req, res) => {
     if (err) return res.status(500).json({ error: 'ログインに失敗しました' });
     req.session.userId = result.user.id;
     req.session.lanCredential = result.credentialId;
+    req.session.cookie.maxAge = lanLogin.SESSION_MAX_AGE_MS;
     res.json({ user: result.user });
   });
 });

@@ -78,6 +78,7 @@ function getDb() {
     }
     migrateOperationLogsActions(db, schema);
     reconcileTagAreas(db);
+    migrateLanLogin(db, schema);
   } catch (e) {
     // Migration failures should not crash startup; log and continue
     console.error('DB migration check failed:', e && e.message ? e.message : e);
@@ -102,6 +103,17 @@ function reconcileTagAreas(database) {
       update.run([...areas].slice(0, 10).join(','), tag);
     }
   })();
+}
+
+/**
+ * The first LAN login stored a token hash. Signers replaced it, and an old token
+ * can't be turned into a key pair, so drop it: an admin issues a signer again.
+ */
+function migrateLanLogin(database, schema) {
+  const columns = database.prepare("PRAGMA table_info('lan_login')").all().map((r) => r.name);
+  if (!columns.includes('token_hash')) return;
+  database.exec('DROP TABLE lan_login');
+  database.exec(schema);
 }
 
 /** Close the database connection (for tests / shutdown). */

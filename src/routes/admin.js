@@ -148,12 +148,24 @@ router.get('/lan-login', (_req, res) => {
   }
 });
 
-/** POST /api/admin/lan-login — body: { userId, url }. Returns the new token once; it is not stored. */
+/**
+ * POST /api/admin/lan-login — body: { userId, url, runtime: 'php'|'node', allowedCidrs }.
+ * Returns the signer's code once; it holds the private key, which is not stored.
+ */
 router.post('/lan-login', (req, res) => {
   try {
-    const { userId, url } = req.body || {};
+    const { userId, url, runtime, allowedCidrs } = req.body || {};
     res.set('Cache-Control', 'no-store');
-    res.json(lanLogin.issue({ userId: parseInt(userId, 10), url, adminId: req.user.id }));
+    res.json(
+      lanLogin.issue({
+        userId: parseInt(userId, 10),
+        url,
+        runtime,
+        allowedCidrs,
+        origin: `${req.protocol}://${req.get('host')}`,
+        adminId: req.user.id,
+      })
+    );
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }

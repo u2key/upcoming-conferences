@@ -330,10 +330,11 @@ async function loadLanLogin() {
     return;
   }
   const s = lanStatus;
+  const runtimeLabel = { php: 'PHP', node: 'Node.js' };
   box.innerHTML = s.enabled
-    ? `<p><span class="badge badge-approved">有効</span> アカウント: <strong>${escapeHtml(s.username || '—')}</strong></p>
-       <p class="hint">配置先: ${escapeHtml(s.url)}<br>発行: ${escapeHtml(formatUtcDateTime(s.issuedAt))} / 最終利用: ${s.lastUsedAt ? escapeHtml(formatUtcDateTime(s.lastUsedAt)) : 'まだありません'}</p>`
-    : '<p><span class="badge badge-hidden">未設定</span> 認証情報は発行されていません。</p>';
+    ? `<p><span class="badge badge-approved">有効</span> アカウント: <strong>${escapeHtml(s.username || '—')}</strong>（${escapeHtml(runtimeLabel[s.runtime] || s.runtime)}）</p>
+       <p class="hint">LAN内サーバ: ${escapeHtml(s.url)}<br>許可する接続元: ${s.allowedCidrs.length ? escapeHtml(s.allowedCidrs.join(', ')) : '制限なし'}<br>発行: ${escapeHtml(formatUtcDateTime(s.issuedAt))} / 最終利用: ${s.lastUsedAt ? escapeHtml(formatUtcDateTime(s.lastUsedAt)) : 'まだありません'}</p>`
+    : '<p><span class="badge badge-hidden">未設定</span> LAN内サーバ用コードは発行されていません。</p>';
   const select = document.getElementById('lan-user');
   select.innerHTML = s.candidates.length
     ? s.candidates.map((u) => `<option value="${u.id}">${escapeHtml(u.username)}</option>`).join('')
@@ -343,22 +344,20 @@ async function loadLanLogin() {
     const input = document.getElementById('lan-url');
     input.value = s.url;
     input.dispatchEvent(new Event('input'));
+    const runtime = document.getElementById('lan-runtime');
+    runtime.value = s.runtime;
+    runtime.dispatchEvent(new Event('change'));
+    document.getElementById('lan-cidrs').value = s.allowedCidrs.join(', ');
   }
   document.getElementById('btn-lan-issue').disabled = !s.candidates.length;
   document.getElementById('btn-lan-url').hidden = !s.enabled;
   document.getElementById('btn-lan-revoke').hidden = !s.enabled;
 }
 
-/** Save the token as a file named like the end of the URL it goes to. */
-function downloadCredential(token, url) {
-  let name = 'uc.cred';
-  try {
-    name = decodeURIComponent(new URL(url).pathname.split('/').pop()) || name;
-  } catch {
-    // keep the default
-  }
+/** Save the signer's code as a file. */
+function downloadSigner(code, name) {
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([`${token}\n`], { type: 'text/plain' }));
+  link.href = URL.createObjectURL(new Blob([code], { type: 'text/plain' }));
   link.download = name;
   document.body.appendChild(link);
   link.click();
@@ -370,36 +369,48 @@ function setupLanLogin() {
   const form = document.getElementById('lan-form');
   const urlInput = document.getElementById('lan-url');
   const url = () => urlInput.value.trim();
-  // The example follows the path being configured
-  const renderCorsExample = () => {
-    let filePath = '/uc.cred';
+  const runtimeSelect = document.getElementById('lan-runtime');
+  // The proxy example follows the path being configured
+  const renderProxyExample = () => {
+    let filePath = '/uc-lan';
     try {
       filePath = new URL(url()).pathname || filePath;
     } catch {
       // keep the default
     }
-    document.getElementById('lan-cors').textContent =
-      `location = ${filePath} {\n  add_header Access-Control-Allow-Origin ${location.origin} always;\n}`;
+    document.getElementById('lan-proxy').textContent =
+      `location = ${filePath} {\n  proxy_pass http://127.0.0.1:8787;\n  proxy_set_header X-Real-IP $remote_addr;\n}`;
   };
-  renderCorsExample();
-  urlInput.addEventListener('input', renderCorsExample);
+  renderProxyExample();
+  urlInput.addEventListener('input', renderProxyExample);
+  runtimeSelect.addEventListener('change', () => {
+    document.getElementById('lan-steps-php').hidden = runtimeSelect.value !== 'php';
+    document.getElementById('lan-steps-node').hidden = runtimeSelect.value !== 'node';
+    urlInput.placeholder =
+      runtimeSelect.value === 'php' ? 'https://www.ourslab.jp/uc-lan.php' : 'https://www.ourslab.jp/uc-lan';
+  });
 
   document.getElementById('btn-lan-issue').addEventListener('click', async () => {
     if (!form.reportValidity()) return;
     if (
       lanStatus &&
       lanStatus.enabled &&
-      !confirm('今の認証情報は使えなくなり、それでログイン中の端末もログアウトされます。新しい認証情報を発行しますか？')
+      !confirm('今のLAN内サーバ用コードは使えなくなり、それでログイン中の端末もログアウトされます。新しいコードを発行しますか？')
     ) {
       return;
     }
     try {
       const res = await api('/api/admin/lan-login', {
         method: 'POST',
-        body: { userId: document.getElementById('lan-user').value, url: url() },
+        body: {
+          userId: document.getElementById('lan-user').value,
+          url: url(),
+          runtime: runtimeSelect.value,
+          allowedCidrs: document.getElementById('lan-cidrs').value,
+        },
       });
-      downloadCredential(res.token, res.status.url);
-      showFlash('認証情報を発行しました。ダウンロードしたファイルを配置先に置いてください');
+      downloadSigner(res.code, res.filename);
+      showFlash('コードを発行しました。ダウンロードしたファイルをLAN内サーバに置いてください');
       await loadLanLogin();
     } catch (err) {
       showFlash(err.message, false);

@@ -139,7 +139,8 @@
       <!-- LAN login -->
       <div class="tab-panel" id="panel-lan" hidden>
         <p class="hint">
-          LAN内だけで読めるURLに認証情報のファイルを置くと、LAN内の端末はログイン画面の「LAN内の端末としてログイン」から、パスワードなしで編集者としてログインできます。
+          LAN内のサーバに署名用のコードを置くと、LAN内の端末はログイン画面の「LAN内の端末としてログイン」から、パスワードなしで編集者としてログインできます（12時間で自動ログアウト）。
+          ログインのたびにこのサイトが1回限りのチャレンジを発行し、LAN内サーバがそれに署名します。このサイトには公開鍵だけを保存します。
         </p>
         <div id="lan-status" class="lan-status"><p class="hint">読み込み中…</p></div>
         <form id="lan-form" class="form-grid lan-form">
@@ -148,25 +149,44 @@
             <select id="lan-user" name="userId" required></select>
           </div>
           <div class="form-field">
-            <label for="lan-url">配置先のURL</label>
-            <input id="lan-url" name="url" type="url" required maxlength="500" placeholder="https://www.ourslab.jp/uc.cred" />
+            <label for="lan-runtime">LAN内サーバの種類</label>
+            <select id="lan-runtime" name="runtime">
+              <option value="php">PHP（7.2以上、sodium拡張）</option>
+              <option value="node">Node.js（16以上）</option>
+            </select>
+          </div>
+          <div class="form-field full">
+            <label for="lan-url">LAN内サーバのURL（コードを置く場所）</label>
+            <input id="lan-url" name="url" type="url" required maxlength="500" placeholder="https://www.ourslab.jp/uc-lan.php" />
+          </div>
+          <div class="form-field full">
+            <label for="lan-cidrs">署名を許可する接続元（任意、推奨）</label>
+            <input id="lan-cidrs" name="allowedCidrs" maxlength="1000" placeholder="例: 192.168.0.0/16, 10.0.0.0/8" />
+            <div class="hint">LAN内のIPアドレス範囲を指定すると、LAN内サーバが誤って外部に公開されていても外からは署名しません。空欄なら制限しません。変更するには再発行が必要です。</div>
           </div>
         </form>
         <div class="form-actions">
-          <button type="button" class="btn" id="btn-lan-issue">認証情報を発行してダウンロード</button>
+          <button type="button" class="btn" id="btn-lan-issue">コードを発行してダウンロード</button>
           <button type="button" class="btn btn-secondary" id="btn-lan-url" hidden>URLだけ保存</button>
           <button type="button" class="btn btn-danger" id="btn-lan-revoke" hidden>無効化</button>
         </div>
         <h2 style="font-size:1rem;margin:1.5rem 0 0.5rem;">設置のしかた</h2>
-        <ol class="lan-steps">
-          <li>ダウンロードしたファイルを、配置先のURLで読めるように置きます。LAN外からは読めないようにしてください。</li>
-          <li>このサイトのページから読めるよう、配置先のサーバでCORSを許可します。nginx の例:
-            <pre class="code-block" id="lan-cors"></pre>
+        <ol class="lan-steps" id="lan-steps-php">
+          <li>ダウンロードした <code>uc-lan.php</code> を、LAN内のWebサーバ（PHP 7.2以上、sodium拡張が有効）の「LAN内サーバのURL」の場所に置きます。LAN外からはアクセスできないようにしてください。</li>
+          <li>そのURLをブラウザで開き、<code>{"service":"uc-lan-signer","ok":true}</code> と表示されることを確認します。<strong>PHPのソースが表示された場合は、PHPとして実行されておらず秘密鍵が見えています。</strong>すぐにファイルを削除し、設定を直してから再発行してください。</li>
+          <li>LAN内の端末でログイン画面を開き、「LAN内の端末としてログイン」を押して確認します。ブラウザがローカルネットワークへのアクセス許可を求めた場合は許可してください。</li>
+        </ol>
+        <ol class="lan-steps" id="lan-steps-node" hidden>
+          <li>ダウンロードした <code>uc-lan-signer.js</code> を、LAN内サーバのWeb公開されないディレクトリに置き、Node.js 16以上で常駐させます（例: <code>PORT=8787 node uc-lan-signer.js</code>。既定では 127.0.0.1 だけで待ち受けます）。</li>
+          <li>WebサーバからHTTPSの「LAN内サーバのURL」へ転送します。nginx の例:
+            <pre class="code-block" id="lan-proxy"></pre>
           </li>
+          <li>そのURLをブラウザで開き、<code>{"service":"uc-lan-signer","ok":true}</code> と表示されることを確認します。</li>
           <li>LAN内の端末でログイン画面を開き、「LAN内の端末としてログイン」を押して確認します。ブラウザがローカルネットワークへのアクセス許可を求めた場合は許可してください。</li>
         </ol>
         <p class="hint">
-          ファイルの中身を持っていれば誰でもログインできるため、LAN外に持ち出さないでください。漏れた場合は「認証情報を発行してダウンロード」で再発行するか「無効化」すると、古い認証情報は使えなくなり、それでログイン中の端末もログアウトされます。
+          このサイトはHTTPSのため、LAN内サーバもHTTPSで動いている必要があります。CORSの許可はコード自体が行うので、Webサーバ側の設定は不要です。
+          コードには秘密鍵が入っています。コードを持っていればどこからでもログインできるため、LAN外に持ち出さないでください。漏れた場合は再発行するか「無効化」すると、古いコードは使えなくなり、それでログイン中の端末もログアウトされます。
         </p>
       </div>
     </div>

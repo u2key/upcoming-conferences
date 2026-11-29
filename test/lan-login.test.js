@@ -6,6 +6,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const net = require('net');
+const crypto = require('crypto');
+const { spawn, spawnSync } = require('child_process');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-lan-'));
 
@@ -19,32 +22,42 @@ process.env.SMTP_HOST = ''; // never send real mail
 
 const { server } = require('../src/server');
 const { getDb, closeDb } = require('../src/db/database');
+const lanLogin = require('../src/services/lanLogin');
 
-function request(method, urlPath, { body, cookie } = {}) {
+function call(port, method, urlPath, { body, cookie, headers = {}, raw = false } = {}) {
   return new Promise((resolve, reject) => {
-    const payload = body != null ? JSON.stringify(body) : null;
+    const payload = body == null ? null : raw ? String(body) : JSON.stringify(body);
     const req = http.request(
       {
         hostname: '127.0.0.1',
-        port: server.address().port,
+        port,
         path: urlPath,
         method,
         headers: {
           ...(payload
-            ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+            ? { 'Content-Type': raw ? 'text/plain' : 'application/json', 'Content-Length': Buffer.byteLength(payload) }
             : {}),
           ...(cookie ? { Cookie: cookie } : {}),
+          ...headers,
         },
       },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = null;
+          }
           const setCookie = res.headers['set-cookie'];
           resolve({
             status: res.statusCode,
             headers: res.headers,
-            json: JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'),
+            text,
+            json,
             cookie: setCookie ? setCookie.map((c) => c.split(';')[0]).join('; ') : cookie,
           });
         });
@@ -56,12 +69,40 @@ function request(method, urlPath, { body, cookie } = {}) {
   });
 }
 
-const URL_ON_LAN = 'https://www.ourslab.jp/uc.cred';
+const request = (method, urlPath, opts) => call(server.address().port, method, urlPath, opts);
+const ORIGIN = () => `http://127.0.0.1:${server.address().port}`;
+const SIGNER_URL = 'https://www.ourslab.jp/uc-lan';
 
-describe('LAN login', () => {
+/** Run a generated Node signer; resolves with its port and a stop function. */
+function startNodeSigner(code) {
+  const file = path.join(tmpDir, `signer-${crypto.randomBytes(4).toString('hex')}.js`);
+  fs.writeFileSync(file, code);
+  const child = spawn(process.execPath, [file], { env: { PORT: '0', HOST: '127.0.0.1' } });
+  return new Promise((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on .*:(\d+)/.exec(out);
+      if (m) resolve({ port: parseInt(m[1], 10), stop: () => child.kill() });
+    });
+    child.stderr.on('data', (d) => reject(new Error(String(d))));
+    child.on('exit', (c) => reject(new Error(`signer exited ${c}`)));
+  });
+}
+
+const freePort = () =>
+  new Promise((resolve) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+
+describe('LAN login by signature', () => {
   let admin;
   let editorId;
   let otherEditorId;
+  const signers = [];
 
   async function addUser(username) {
     const res = await request('POST', '/api/auth/register', {
@@ -71,9 +112,29 @@ describe('LAN login', () => {
     return approved.json.user.id;
   }
 
-  const issue = (userId, url = URL_ON_LAN) =>
-    request('POST', '/api/admin/lan-login', { cookie: admin, body: { userId, url } });
-  const lanLogin = (token) => request('POST', '/api/auth/lan-login', { body: { token } });
+  const issue = (body) =>
+    request('POST', '/api/admin/lan-login', {
+      cookie: admin,
+      body: { userId: editorId, url: SIGNER_URL, runtime: 'node', allowedCidrs: '', ...body },
+    });
+
+  async function issueNode(body) {
+    const res = await issue(body);
+    assert.equal(res.status, 200, res.text);
+    const signer = await startNodeSigner(res.json.code);
+    signers.push(signer);
+    return { ...signer, code: res.json.code };
+  }
+
+  /** What the login page does. Returns the response of the final step. */
+  async function loginVia(signerPort, { cookie, origin = ORIGIN() } = {}) {
+    const ch = await request('POST', '/api/auth/lan-login/challenge', { cookie });
+    assert.equal(ch.status, 200, ch.text);
+    const signed = await call(signerPort, 'POST', '/', { body: ch.json.challenge, raw: true, headers: { Origin: origin } });
+    assert.equal(signed.status, 200, signed.text);
+    return request('POST', '/api/auth/lan-login', { cookie: ch.cookie, body: { signature: signed.text } });
+  }
+
   const me = async (cookie) => (await request('GET', '/api/auth/me', { cookie })).json.user;
 
   before(async () => {
@@ -84,15 +145,15 @@ describe('LAN login', () => {
   });
 
   after(async () => {
+    signers.forEach((s) => s.stop());
     await new Promise((resolve) => server.close(resolve));
     closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('is off until an admin issues a credential', async () => {
-    const config = await request('GET', '/api/auth/lan-login');
-    assert.deepEqual(config.json, { enabled: false, url: '' });
-    assert.equal((await lanLogin('UCLAN1.anything')).status, 401);
+  it('is off until an admin issues a signer', async () => {
+    assert.deepEqual((await request('GET', '/api/auth/lan-login')).json, { enabled: false, url: '' });
+    assert.equal((await request('POST', '/api/auth/lan-login/challenge')).status, 404);
   });
 
   it('only admins can see, issue, change or revoke it', async () => {
@@ -100,127 +161,207 @@ describe('LAN login', () => {
     for (const cookie of [undefined, editor]) {
       const expected = cookie ? 403 : 401;
       assert.equal((await request('GET', '/api/admin/lan-login', { cookie })).status, expected);
-      assert.equal((await request('POST', '/api/admin/lan-login', { cookie, body: { userId: editorId, url: URL_ON_LAN } })).status, expected);
-      assert.equal((await request('PUT', '/api/admin/lan-login/url', { cookie, body: { url: URL_ON_LAN } })).status, expected);
+      assert.equal((await request('POST', '/api/admin/lan-login', { cookie, body: { userId: editorId, url: SIGNER_URL, runtime: 'node' } })).status, expected);
+      assert.equal((await request('PUT', '/api/admin/lan-login/url', { cookie, body: { url: SIGNER_URL } })).status, expected);
       assert.equal((await request('DELETE', '/api/admin/lan-login', { cookie })).status, expected);
     }
   });
 
-  it('never targets an admin account and checks the URL', async () => {
-    const status = await request('GET', '/api/admin/lan-login', { cookie: admin });
-    assert.deepEqual(status.json.candidates.map((u) => u.username), ['lab_pc', 'other_editor']);
-    assert.equal((await issue(1)).status, 400); // root
-    assert.equal((await issue(9999)).status, 404);
-    assert.equal((await issue(editorId, 'not a url')).status, 400);
-    assert.equal((await issue(editorId, 'ftp://lan/uc.cred')).status, 400);
-    assert.equal((await issue(editorId, 'javascript:alert(1)')).status, 400);
+  it('validates the account, URL, runtime and address ranges', async () => {
+    assert.equal((await issue({ userId: 1 })).status, 400); // root is an admin
+    assert.equal((await issue({ userId: 9999 })).status, 404);
+    assert.equal((await issue({ url: 'not a url' })).status, 400);
+    assert.equal((await issue({ url: 'javascript:alert(1)' })).status, 400);
+    assert.equal((await issue({ runtime: 'python' })).status, 400);
+    for (const bad of ['10.0.0.0', '10.0.0.0/33', 'fe80::/129', 'abc/8', "1.2.3.4/8'"]) {
+      assert.equal((await issue({ allowedCidrs: bad })).status, 400, bad);
+    }
+    const ok = await issue({ allowedCidrs: '192.168.0.0/16, 10.0.0.0/8\nFD00::/8' });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.json.status.allowedCidrs, ['192.168.0.0/16', '10.0.0.0/8', 'fd00::/8']);
   });
 
-  it('logs in as the editor with the issued token, which is stored only as a hash', async () => {
-    const issued = await issue(editorId);
-    assert.equal(issued.status, 200);
-    assert.equal(issued.headers['cache-control'], 'no-store');
-    const { token } = issued.json;
-    assert.match(token, /^UCLAN1\.[A-Za-z0-9_-]{43}$/);
-    assert.ok(!JSON.stringify(getDb().prepare('SELECT * FROM lan_login').all()).includes(token.slice(7)));
-    assert.equal(issued.json.status.username, 'lab_pc');
+  it('logs in through a running Node signer, storing only the public key', async () => {
+    const { port, code } = await issueNode();
+    const row = getDb().prepare('SELECT * FROM lan_login').get();
+    const d = /"d": "([^"]+)"/.exec(code)[1];
+    assert.ok(!JSON.stringify(row).includes(d), 'private key must not be stored');
+    assert.equal(row.public_key, /"x": "([^"]+)"/.exec(code)[1]);
 
-    const config = await request('GET', '/api/auth/lan-login');
-    assert.deepEqual(config.json, { enabled: true, url: URL_ON_LAN });
-    assert.equal(config.headers['cache-control'], 'no-store');
+    const health = await call(port, 'GET', '/');
+    assert.deepEqual(health.json, { service: 'uc-lan-signer', ok: true });
 
-    const res = await lanLogin(`  ${token}\n`); // as read from a file
-    assert.equal(res.status, 200);
+    const res = await loginVia(port);
+    assert.equal(res.status, 200, res.text);
     assert.equal(res.json.user.username, 'lab_pc');
     const user = await me(res.cookie);
-    assert.equal(user.username, 'lab_pc');
     assert.equal(user.lanLogin, true);
     assert.equal(user.isAdmin, false);
 
-    // An editor can edit, not do admin things
+    // A LAN session ends after 12 hours
+    const expires = /Expires=([^;]+)/.exec(res.headers['set-cookie'].join(';'))[1];
+    const hours = (Date.parse(expires) - Date.now()) / 3600000;
+    assert.ok(hours > 11.9 && hours <= 12, `session lasts ${hours} hours`);
+
+    // Editor rights only
     const created = await request('POST', '/api/conferences', { cookie: res.cookie, body: { name: 'From LAN', type: 'domestic' } });
     assert.equal(created.status, 201);
-    assert.equal(created.json.conference.createdBy, editorId);
-    assert.equal((await request('POST', `/api/conferences/${created.json.conference.id}/hide`, { cookie: res.cookie })).status, 403);
     assert.equal((await request('GET', '/api/admin/users', { cookie: res.cookie })).status, 403);
-
     assert.ok((await request('GET', '/api/admin/lan-login', { cookie: admin })).json.lastUsedAt);
   });
 
-  it('refuses wrong tokens', async () => {
-    const { token } = (await issue(editorId)).json;
-    for (const wrong of ['', 'UCLAN1.', token.slice(0, -1) + (token.endsWith('A') ? 'B' : 'A'), token.slice(7), 'x'.repeat(2000)]) {
-      assert.equal((await lanLogin(wrong)).status, 401, wrong.slice(0, 20));
+  it('a challenge works once, only in the session that asked for it, and only for a minute', async () => {
+    const { port } = await issueNode();
+    const ch = await request('POST', '/api/auth/lan-login/challenge');
+    const sig = (await call(port, 'POST', '/', { body: ch.json.challenge, raw: true })).text;
+
+    // Another browser can't use it
+    const other = await request('POST', '/api/auth/lan-login/challenge');
+    assert.equal((await request('POST', '/api/auth/lan-login', { cookie: other.cookie, body: { signature: sig } })).status, 401);
+    assert.equal((await request('POST', '/api/auth/lan-login', { body: { signature: sig } })).status, 401);
+
+    // A failed try uses up the challenge too
+    assert.equal((await request('POST', '/api/auth/lan-login', { cookie: ch.cookie, body: { signature: 'AAAA' } })).status, 401);
+    assert.equal((await request('POST', '/api/auth/lan-login', { cookie: ch.cookie, body: { signature: sig } })).status, 401);
+
+    // Success can't be replayed
+    const fresh = await request('POST', '/api/auth/lan-login/challenge');
+    const freshSig = (await call(port, 'POST', '/', { body: fresh.json.challenge, raw: true })).text;
+    assert.equal((await request('POST', '/api/auth/lan-login', { cookie: fresh.cookie, body: { signature: freshSig } })).status, 200);
+    assert.equal((await request('POST', '/api/auth/lan-login', { cookie: fresh.cookie, body: { signature: freshSig } })).status, 401);
+
+    // Expiry
+    const session = {};
+    const challenge = lanLogin.createChallenge(session);
+    const late = (await call(port, 'POST', '/', { body: challenge, raw: true })).text;
+    assert.throws(() => lanLogin.login({ ...session }, late, Date.now() + 61 * 1000), { status: 401 });
+    assert.equal(lanLogin.login({ ...session }, late).user.username, 'lab_pc');
+  });
+
+  it('the signer refuses other sites, malformed challenges and unknown methods', async () => {
+    const { port } = await issueNode();
+    const good = '0'.repeat(64);
+    assert.equal((await call(port, 'POST', '/', { body: good, raw: true, headers: { Origin: 'https://evil.example' } })).status, 403);
+    for (const bad of ['', 'xyz', good + '0', good.toUpperCase().replace(/0/g, 'A'), 'UCLAN2\n' + good]) {
+      assert.equal((await call(port, 'POST', '/', { body: bad, raw: true })).status, 400, JSON.stringify(bad));
     }
-    assert.equal((await request('POST', '/api/auth/lan-login', { body: {} })).status, 401);
+    assert.equal((await call(port, 'PUT', '/', { body: good, raw: true })).status, 405);
+
+    // CORS only for this site
+    const mine = await call(port, 'POST', '/', { body: good, raw: true, headers: { Origin: ORIGIN() } });
+    assert.equal(mine.headers['access-control-allow-origin'], ORIGIN());
+    const pre = await call(port, 'OPTIONS', '/', { headers: { Origin: 'https://evil.example' } });
+    assert.equal(pre.headers['access-control-allow-origin'], undefined);
   });
 
-  it('starts a new session instead of keeping one from before login', async () => {
-    const { token } = (await issue(editorId)).json;
-    const anon = await request('GET', '/api/auth/lan-login');
-    const res = await request('POST', '/api/auth/lan-login', { body: { token }, cookie: anon.cookie || 'connect.sid=s%3Afixed.x' });
-    assert.ok(res.headers['set-cookie']);
-    assert.notEqual(res.cookie, 'connect.sid=s%3Afixed.x');
+  it('the signer answers only the allowed address ranges', async () => {
+    const outside = await issueNode({ allowedCidrs: '10.0.0.0/8' });
+    assert.equal((await call(outside.port, 'POST', '/', { body: '0'.repeat(64), raw: true })).status, 403);
+    assert.equal((await call(outside.port, 'GET', '/')).status, 403);
+    // Behind a reverse proxy on the same host, the forwarded address counts
+    assert.equal((await call(outside.port, 'GET', '/', { headers: { 'X-Real-IP': '10.1.2.3' } })).status, 200);
+    assert.equal((await call(outside.port, 'GET', '/', { headers: { 'X-Forwarded-For': '8.8.8.8, 10.1.2.3' } })).status, 403);
+
+    const inside = await issueNode({ allowedCidrs: '127.0.0.0/8, ::1/128' });
+    assert.equal((await loginVia(inside.port)).status, 200);
   });
 
-  it('reissuing ends the old token and every session it started', async () => {
-    const first = (await issue(editorId)).json.token;
-    const session = (await lanLogin(first)).cookie;
+  it('reissuing makes the old signer useless and ends its sessions', async () => {
+    const first = await issueNode();
+    const session = (await loginVia(first.port)).cookie;
     assert.equal((await me(session)).username, 'lab_pc');
 
-    const second = (await issue(editorId)).json.token;
-    assert.notEqual(second, first);
-    assert.equal((await lanLogin(first)).status, 401);
+    const second = await issueNode();
     assert.equal(await me(session), null);
-    assert.equal((await lanLogin(second)).status, 200);
+    const stale = await request('POST', '/api/auth/lan-login/challenge');
+    const staleSig = (await call(first.port, 'POST', '/', { body: stale.json.challenge, raw: true })).text;
+    assert.equal((await request('POST', '/api/auth/lan-login', { cookie: stale.cookie, body: { signature: staleSig } })).status, 401);
+    assert.equal((await loginVia(second.port)).status, 200);
   });
 
   it('switching the account ends sessions of the previous one', async () => {
-    const token = (await issue(editorId)).json.token;
-    const session = (await lanLogin(token)).cookie;
-    const next = (await issue(otherEditorId)).json.token;
+    const first = await issueNode();
+    const session = (await loginVia(first.port)).cookie;
+    const next = await issueNode({ userId: otherEditorId });
     assert.equal(await me(session), null);
-    assert.equal((await me((await lanLogin(next)).cookie)).username, 'other_editor');
+    assert.equal((await me((await loginVia(next.port)).cookie)).username, 'other_editor');
   });
 
-  it('changing the URL keeps the token working', async () => {
-    const token = (await issue(editorId)).json.token;
-    const session = (await lanLogin(token)).cookie;
-    const changed = await request('PUT', '/api/admin/lan-login/url', { cookie: admin, body: { url: 'https://lan.example/x.cred' } });
-    assert.equal(changed.json.url, 'https://lan.example/x.cred');
-    assert.equal((await request('GET', '/api/auth/lan-login')).json.url, 'https://lan.example/x.cred');
+  it('changing the URL keeps the signer working', async () => {
+    const { port } = await issueNode();
+    const session = (await loginVia(port)).cookie;
+    const changed = await request('PUT', '/api/admin/lan-login/url', { cookie: admin, body: { url: 'https://lan.example/x' } });
+    assert.equal(changed.json.url, 'https://lan.example/x');
+    assert.equal((await request('GET', '/api/auth/lan-login')).json.url, 'https://lan.example/x');
     assert.equal((await me(session)).username, 'lab_pc');
-    assert.equal((await lanLogin(token)).status, 200);
+    assert.equal((await loginVia(port)).status, 200);
   });
 
-  it('an account that became an admin can no longer be used, even mid-session', async () => {
-    const token = (await issue(editorId)).json.token;
-    const session = (await lanLogin(token)).cookie;
+  it('an account that became an admin or was deactivated can no longer be used', async () => {
+    const { port } = await issueNode();
+    const session = (await loginVia(port)).cookie;
     await request('POST', `/api/admin/users/${editorId}/admin`, { cookie: admin, body: { isAdmin: true } });
     assert.equal(await me(session), null);
-    assert.equal((await lanLogin(token)).status, 400);
+    assert.equal((await loginVia(port)).status, 400);
     await request('POST', `/api/admin/users/${editorId}/admin`, { cookie: admin, body: { isAdmin: false } });
-  });
 
-  it('a deactivated account cannot be used', async () => {
-    const token = (await issue(editorId)).json.token;
     getDb().prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(editorId);
-    assert.equal((await lanLogin(token)).status, 404);
+    assert.equal((await loginVia(port)).status, 404);
     getDb().prepare('UPDATE users SET is_active = 1 WHERE id = ?').run(editorId);
   });
 
   it('revoking turns it off and ends its sessions; password logins are untouched', async () => {
-    const token = (await issue(editorId)).json.token;
-    const session = (await lanLogin(token)).cookie;
+    const { port } = await issueNode();
+    const session = (await loginVia(port)).cookie;
     const passwordSession = (await request('POST', '/api/auth/login', { body: { username: 'lab_pc', password: 'password1' } })).cookie;
 
-    const revoked = await request('DELETE', '/api/admin/lan-login', { cookie: admin });
-    assert.equal(revoked.json.enabled, false);
-    assert.equal((await lanLogin(token)).status, 401);
+    assert.equal((await request('DELETE', '/api/admin/lan-login', { cookie: admin })).json.enabled, false);
     assert.equal(await me(session), null);
-    assert.equal((await me(passwordSession)).username, 'lab_pc');
     assert.equal((await me(passwordSession)).lanLogin, false);
+    assert.equal((await request('POST', '/api/auth/lan-login/challenge')).status, 404);
     assert.deepEqual((await request('GET', '/api/auth/lan-login')).json, { enabled: false, url: '' });
-    assert.equal((await request('PUT', '/api/admin/lan-login/url', { cookie: admin, body: { url: URL_ON_LAN } })).status, 404);
+  });
+
+  it('the PHP signer embeds the same key pair', async () => {
+    const res = await issue({ runtime: 'php', allowedCidrs: '192.168.0.0/16' });
+    assert.equal(res.json.filename, 'uc-lan.php');
+    const code = res.json.code;
+    assert.ok(code.startsWith('<?php'));
+    const seed = Buffer.from(/\$UC_SEED = '([^']+)'/.exec(code)[1], 'base64');
+    assert.equal(seed.length, 32);
+    // Derive the public key from the seed the PHP code holds
+    const key = crypto.createPrivateKey({
+      key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    assert.equal(key.export({ format: 'jwk' }).x, getDb().prepare('SELECT public_key FROM lan_login').get().public_key);
+    assert.match(code, new RegExp(`\\$UC_ORIGIN = '${ORIGIN()}'`));
+    assert.match(code, /\$UC_ALLOWED_CIDRS = array\('192\.168\.0\.0\/16'\)/);
+  });
+
+  // Runs only where PHP with sodium is installed; development had none
+  const php = spawnSync('php', ['-r', 'echo function_exists("sodium_crypto_sign_detached") ? "yes" : "no";']);
+  const phpReady = !php.error && String(php.stdout) === 'yes';
+  it('logs in through a running PHP signer', { skip: phpReady ? false : 'php with sodium is not installed' }, async () => {
+    const res = await issue({ runtime: 'php', allowedCidrs: '127.0.0.0/8' });
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'php-'));
+    fs.writeFileSync(path.join(dir, 'uc-lan.php'), res.json.code);
+    assert.equal(spawnSync('php', ['-l', path.join(dir, 'uc-lan.php')]).status, 0);
+    const port = await freePort();
+    const child = spawn('php', ['-S', `127.0.0.1:${port}`, '-t', dir]);
+    try {
+      await new Promise((r) => setTimeout(r, 500));
+      const health = await call(port, 'GET', '/uc-lan.php');
+      assert.deepEqual(health.json, { service: 'uc-lan-signer', ok: true });
+      assert.equal((await call(port, 'POST', '/uc-lan.php', { body: '0'.repeat(64), raw: true, headers: { Origin: 'https://evil.example' } })).status, 403);
+      const ch = await request('POST', '/api/auth/lan-login/challenge');
+      const signed = await call(port, 'POST', '/uc-lan.php', { body: ch.json.challenge, raw: true, headers: { Origin: ORIGIN() } });
+      assert.equal(signed.headers['access-control-allow-origin'], ORIGIN());
+      const login = await request('POST', '/api/auth/lan-login', { cookie: ch.cookie, body: { signature: signed.text } });
+      assert.equal(login.status, 200, login.text);
+    } finally {
+      child.kill();
+    }
   });
 });

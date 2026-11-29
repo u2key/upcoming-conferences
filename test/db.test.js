@@ -122,6 +122,32 @@ describe('database', () => {
     }
   });
 
+  it('replaces the token-based LAN login table, dropping the old token', () => {
+    const config = require('../src/config');
+    const originalPath = config.dbPath;
+    closeDb();
+    config.dbPath = path.join(tmpDir, 'lan.db');
+    try {
+      const Database = require('better-sqlite3');
+      const old = new Database(config.dbPath);
+      old.exec(`CREATE TABLE lan_login (id INTEGER PRIMARY KEY CHECK (id = 1), credential_id TEXT NOT NULL,
+        user_id INTEGER NOT NULL, token_hash TEXT NOT NULL, cred_url TEXT NOT NULL, issued_by INTEGER,
+        issued_at TEXT NOT NULL DEFAULT (datetime('now')), last_used_at TEXT)`);
+      old.prepare(`INSERT INTO lan_login (id, credential_id, user_id, token_hash, cred_url) VALUES (1, 'c', 1, 'h', 'u')`).run();
+      old.close();
+
+      const db = getDb();
+      const columns = db.prepare(`PRAGMA table_info('lan_login')`).all().map((c) => c.name);
+      assert.ok(columns.includes('public_key') && !columns.includes('token_hash'));
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM lan_login').get().c, 0);
+      closeDb();
+      getDb(); // idempotent
+    } finally {
+      closeDb();
+      config.dbPath = originalPath;
+    }
+  });
+
   it('migrates operation_logs from a database that predates delete logging', () => {
     const Database = require('better-sqlite3');
     const config = require('../src/config');
