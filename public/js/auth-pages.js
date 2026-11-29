@@ -30,6 +30,47 @@ async function setupLogin() {
   });
 }
 
+/** Offer LAN login: the browser fetches the credential from a URL only the LAN can reach. */
+async function setupLanLogin() {
+  const box = document.getElementById('lan-login');
+  if (!box) return;
+  let config;
+  try {
+    config = await api('/api/auth/lan-login');
+  } catch {
+    return;
+  }
+  if (!config.enabled) return;
+  box.hidden = false;
+  const button = document.getElementById('btn-lan-login');
+  const errEl = document.getElementById('lan-login-error');
+  button.addEventListener('click', async () => {
+    errEl.textContent = '';
+    button.disabled = true;
+    let token;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const res = await fetch(config.url, { credentials: 'omit', cache: 'no-store', signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(String(res.status));
+      token = (await res.text()).trim();
+    } catch {
+      errEl.textContent =
+        'LAN内の認証情報を取得できませんでした。LAN内の端末からアクセスしているか確認してください。';
+      button.disabled = false;
+      return;
+    }
+    try {
+      await api('/api/auth/lan-login', { method: 'POST', body: { token } });
+      location.href = '/';
+    } catch (err) {
+      errEl.textContent = err.message;
+      button.disabled = false;
+    }
+  });
+}
+
 async function setupRegister() {
   await renderNavAuth();
   const form = document.getElementById('register-form');
@@ -107,7 +148,10 @@ async function setupChangePassword() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  if (document.getElementById('login-form')) setupLogin();
+  if (document.getElementById('login-form')) {
+    setupLogin();
+    setupLanLogin();
+  }
   if (document.getElementById('register-form')) setupRegister();
   if (document.getElementById('change-password-form')) setupChangePassword();
 });

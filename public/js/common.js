@@ -135,6 +135,7 @@ async function renderNavAuth() {
 
   el.innerHTML = `
     <span class="nav-user">${escapeHtml(user.fullName || user.username)}
+      ${user.lanLogin ? '<span class="badge badge-hidden">LAN端末</span>' : ''}
       ${user.isAdmin ? '<span class="badge badge-pending">admin</span>' : ''}
     </span>
     ${adminLink}

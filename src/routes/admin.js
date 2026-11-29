@@ -6,6 +6,7 @@ const audit = require('../services/audit');
 const conferences = require('../services/conferences');
 const mail = require('../services/mail');
 const notifications = require('../services/notifications');
+const lanLogin = require('../services/lanLogin');
 const users = require('../services/users');
 const { requireAdmin } = require('../middleware/auth');
 
@@ -133,6 +134,44 @@ router.get('/notifications', (_req, res) => {
 router.post('/notifications/send', async (req, res) => {
   try {
     res.json(await notifications.sendNow(req.user.id));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/** GET /api/admin/lan-login — LAN login settings and the accounts it may use */
+router.get('/lan-login', (_req, res) => {
+  try {
+    res.json(lanLogin.getStatus());
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/** POST /api/admin/lan-login — body: { userId, url }. Returns the new token once; it is not stored. */
+router.post('/lan-login', (req, res) => {
+  try {
+    const { userId, url } = req.body || {};
+    res.set('Cache-Control', 'no-store');
+    res.json(lanLogin.issue({ userId: parseInt(userId, 10), url, adminId: req.user.id }));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/** PUT /api/admin/lan-login/url — body: { url } */
+router.put('/lan-login/url', (req, res) => {
+  try {
+    res.json(lanLogin.updateUrl((req.body || {}).url));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/** DELETE /api/admin/lan-login — revoke; sessions it started end on their next request */
+router.delete('/lan-login', (_req, res) => {
+  try {
+    res.json(lanLogin.revoke());
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }

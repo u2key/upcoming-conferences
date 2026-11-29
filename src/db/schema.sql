@@ -94,6 +94,22 @@ CREATE TABLE IF NOT EXISTS notification_runs (
   FOREIGN KEY (triggered_by) REFERENCES users(id)
 );
 
+-- the credential for logging in from inside a LAN without a password (at most one)
+CREATE TABLE IF NOT EXISTS lan_login (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  -- changes on every issue, so sessions from an earlier credential can be ended
+  credential_id TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  -- SHA-256 of the token; the token itself is never stored
+  token_hash TEXT NOT NULL,
+  cred_url TEXT NOT NULL,
+  issued_by INTEGER,
+  issued_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_used_at TEXT,
+  FOREIGN KEY (user_id) REFERENCES users(id),
+  FOREIGN KEY (issued_by) REFERENCES users(id)
+);
+
 -- express-session store (connect-sqlite3 compatible shape, managed manually)
 CREATE TABLE IF NOT EXISTS sessions (
   sid TEXT PRIMARY KEY,

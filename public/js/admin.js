@@ -30,6 +30,7 @@ function setupTabs() {
       if (tab.dataset.panel === 'panel-logs') loadLogs();
       if (tab.dataset.panel === 'panel-users') loadUsers();
       if (tab.dataset.panel === 'panel-notifications') loadNotifications();
+      if (tab.dataset.panel === 'panel-lan') loadLanLogin();
     });
   });
 }
@@ -317,6 +318,117 @@ function setupNotifications() {
   });
 }
 
+/* ---------- LAN login ---------- */
+let lanStatus = null;
+
+async function loadLanLogin() {
+  const box = document.getElementById('lan-status');
+  try {
+    lanStatus = await api('/api/admin/lan-login');
+  } catch (err) {
+    box.innerHTML = `<p class="form-error">${escapeHtml(err.message)}</p>`;
+    return;
+  }
+  const s = lanStatus;
+  box.innerHTML = s.enabled
+    ? `<p><span class="badge badge-approved">有効</span> アカウント: <strong>${escapeHtml(s.username || '—')}</strong></p>
+       <p class="hint">配置先: ${escapeHtml(s.url)}<br>発行: ${escapeHtml(formatUtcDateTime(s.issuedAt))} / 最終利用: ${s.lastUsedAt ? escapeHtml(formatUtcDateTime(s.lastUsedAt)) : 'まだありません'}</p>`
+    : '<p><span class="badge badge-hidden">未設定</span> 認証情報は発行されていません。</p>';
+  const select = document.getElementById('lan-user');
+  select.innerHTML = s.candidates.length
+    ? s.candidates.map((u) => `<option value="${u.id}">${escapeHtml(u.username)}</option>`).join('')
+    : '<option value="">編集者アカウントがありません</option>';
+  if (s.enabled && s.candidates.some((u) => u.id === s.userId)) select.value = String(s.userId);
+  if (s.enabled) {
+    const input = document.getElementById('lan-url');
+    input.value = s.url;
+    input.dispatchEvent(new Event('input'));
+  }
+  document.getElementById('btn-lan-issue').disabled = !s.candidates.length;
+  document.getElementById('btn-lan-url').hidden = !s.enabled;
+  document.getElementById('btn-lan-revoke').hidden = !s.enabled;
+}
+
+/** Save the token as a file named like the end of the URL it goes to. */
+function downloadCredential(token, url) {
+  let name = 'uc.cred';
+  try {
+    name = decodeURIComponent(new URL(url).pathname.split('/').pop()) || name;
+  } catch {
+    // keep the default
+  }
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([`${token}\n`], { type: 'text/plain' }));
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function setupLanLogin() {
+  const form = document.getElementById('lan-form');
+  const urlInput = document.getElementById('lan-url');
+  const url = () => urlInput.value.trim();
+  // The example follows the path being configured
+  const renderCorsExample = () => {
+    let filePath = '/uc.cred';
+    try {
+      filePath = new URL(url()).pathname || filePath;
+    } catch {
+      // keep the default
+    }
+    document.getElementById('lan-cors').textContent =
+      `location = ${filePath} {\n  add_header Access-Control-Allow-Origin ${location.origin} always;\n}`;
+  };
+  renderCorsExample();
+  urlInput.addEventListener('input', renderCorsExample);
+
+  document.getElementById('btn-lan-issue').addEventListener('click', async () => {
+    if (!form.reportValidity()) return;
+    if (
+      lanStatus &&
+      lanStatus.enabled &&
+      !confirm('今の認証情報は使えなくなり、それでログイン中の端末もログアウトされます。新しい認証情報を発行しますか？')
+    ) {
+      return;
+    }
+    try {
+      const res = await api('/api/admin/lan-login', {
+        method: 'POST',
+        body: { userId: document.getElementById('lan-user').value, url: url() },
+      });
+      downloadCredential(res.token, res.status.url);
+      showFlash('認証情報を発行しました。ダウンロードしたファイルを配置先に置いてください');
+      await loadLanLogin();
+    } catch (err) {
+      showFlash(err.message, false);
+    }
+  });
+
+  document.getElementById('btn-lan-url').addEventListener('click', async () => {
+    if (!form.reportValidity()) return;
+    try {
+      await api('/api/admin/lan-login/url', { method: 'PUT', body: { url: url() } });
+      showFlash('配置先のURLを保存しました');
+      await loadLanLogin();
+    } catch (err) {
+      showFlash(err.message, false);
+    }
+  });
+
+  document.getElementById('btn-lan-revoke').addEventListener('click', async () => {
+    if (!confirm('LAN内ログインを無効にしますか？ これでログイン中の端末もログアウトされます。')) return;
+    try {
+      await api('/api/admin/lan-login', { method: 'DELETE' });
+      showFlash('LAN内ログインを無効にしました');
+      await loadLanLogin();
+    } catch (err) {
+      showFlash(err.message, false);
+    }
+  });
+}
+
 async function main() {
   const user = await renderNavAuth();
   if (!user || !user.isAdmin) {
@@ -330,6 +442,7 @@ async function main() {
 
   setupTabs();
   setupNotifications();
+  setupLanLogin();
   document
     .getElementById('tbody-applications')
     .addEventListener('click', onApplicationAction);

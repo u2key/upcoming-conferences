@@ -1,12 +1,15 @@
 'use strict';
 
 const users = require('../services/users');
+const lanLogin = require('../services/lanLogin');
 
 /** Attach req.user from session if present. */
 function loadUser(req, _res, next) {
   if (req.session && req.session.userId) {
     req.user = users.findById(req.session.userId);
-    if (!req.user || !req.user.isActive) {
+    const lanEnded =
+      req.user && req.session.lanCredential && !lanLogin.isValidSession(req.session.lanCredential, req.user);
+    if (!req.user || !req.user.isActive || lanEnded) {
       req.user = null;
       req.session.destroy(() => {});
     }

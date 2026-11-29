@@ -907,3 +907,27 @@ table.hidden-list td.actions .btn { margin: 0.1rem 0; }
   border-radius: 999px;
   cursor: pointer;
 }
+
+/* LAN login */
+.lan-login {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+.lan-status p {
+  margin: 0.4rem 0;
+}
+.lan-form {
+  margin-top: 0.75rem;
+}
+@media (min-width: 641px) {
+  .lan-form { grid-template-columns: 1fr 2fr; }
+}
+.lan-steps {
+  margin: 0;
+  padding-left: 1.25rem;
+  font-size: 0.9rem;
+}
+.lan-steps li {
+  margin-bottom: 0.5rem;
+}

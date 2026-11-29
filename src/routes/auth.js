@@ -3,6 +3,7 @@
 const express = require('express');
 const users = require('../services/users');
 const applications = require('../services/applications');
+const lanLogin = require('../services/lanLogin');
 const { requireAuth } = require('../middleware/auth');
 
 const router = express.Router();
@@ -23,6 +24,33 @@ router.post('/login', (req, res) => {
   res.json({ user });
 });
 
+/** GET /api/auth/lan-login — whether LAN login is offered, and where the login page fetches the credential */
+router.get('/lan-login', (_req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    res.json(lanLogin.publicConfig());
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/** POST /api/auth/lan-login — body: { token } as fetched from the LAN-only URL */
+router.post('/lan-login', (req, res) => {
+  let result;
+  try {
+    result = lanLogin.login((req.body || {}).token);
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message });
+  }
+  // A new session id, so one fixed before login can't be reused
+  req.session.regenerate((err) => {
+    if (err) return res.status(500).json({ error: 'ログインに失敗しました' });
+    req.session.userId = result.user.id;
+    req.session.lanCredential = result.credentialId;
+    res.json({ user: result.user });
+  });
+});
+
 /** POST /api/auth/logout */
 router.post('/logout', (req, res) => {
   req.session.destroy((err) => {
@@ -35,7 +63,7 @@ router.post('/logout', (req, res) => {
 /** GET /api/auth/me */
 router.get('/me', (req, res) => {
   if (!req.user) return res.json({ user: null });
-  res.json({ user: req.user });
+  res.json({ user: { ...req.user, lanLogin: !!req.session.lanCredential } });
 });
 
 /** POST /api/auth/register — account application */
