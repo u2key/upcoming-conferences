@@ -4,9 +4,10 @@ const { api } = window.UCApi;
 const { renderNavAuth } = window.UCCommon;
 
 async function setupLogin() {
-  await renderNavAuth();
+  const current = await renderNavAuth();
   const form = document.getElementById('login-form');
   if (!form) return;
+  document.getElementById('auto-login-note').hidden = !(current && current.lanLogin);
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();

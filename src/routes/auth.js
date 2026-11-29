@@ -20,8 +20,13 @@ router.post('/login', (req, res) => {
     return res.status(401).json({ error: 'ユーザ名またはパスワードが正しくありません' });
   }
 
-  req.session.userId = user.id;
-  res.json({ user });
+  // A fresh session: drops anything from before, including a LAN auto-login
+  // (whose marker would otherwise end this session), and defeats session fixation
+  req.session.regenerate((err) => {
+    if (err) return res.status(500).json({ error: 'ログインに失敗しました' });
+    req.session.userId = user.id;
+    res.json({ user });
+  });
 });
 
 /** GET /api/auth/lan-login — whether LAN login is offered, and where the login page fetches the credential */

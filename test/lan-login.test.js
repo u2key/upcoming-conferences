@@ -310,6 +310,28 @@ describe('LAN login by signature', () => {
     getDb().prepare('UPDATE users SET is_active = 1 WHERE id = ?').run(editorId);
   });
 
+  it('logging in with a password from an auto-logged-in browser switches account', async () => {
+    const { port } = await issueNode();
+    const lan = await loginVia(port);
+    assert.equal((await me(lan.cookie)).lanLogin, true);
+
+    const switched = await request('POST', '/api/auth/login', {
+      cookie: lan.cookie,
+      body: { username: 'other_editor', password: 'password1' },
+    });
+    assert.equal(switched.status, 200);
+    assert.notEqual(switched.cookie, lan.cookie, 'a new session id');
+    const user = await me(switched.cookie);
+    assert.equal(user.username, 'other_editor');
+    assert.equal(user.lanLogin, false);
+    // Still logged in on later requests, and with the normal session length
+    assert.equal((await me(switched.cookie)).username, 'other_editor');
+    const expires = /Expires=([^;]+)/.exec(switched.headers['set-cookie'].join(';'))[1];
+    assert.ok((Date.parse(expires) - Date.now()) / 86400000 > 6.9);
+    // The old auto-login session is gone
+    assert.equal(await me(lan.cookie), null);
+  });
+
   it('revoking turns it off and ends its sessions; password logins are untouched', async () => {
     const { port } = await issueNode();
     const session = (await loginVia(port)).cookie;
@@ -360,8 +382,41 @@ describe('LAN login by signature', () => {
       assert.equal(signed.headers['access-control-allow-origin'], ORIGIN());
       const login = await request('POST', '/api/auth/lan-login', { cookie: ch.cookie, body: { signature: signed.text } });
       assert.equal(login.status, 200, login.text);
+      assert.equal(signed.headers['cache-control'], 'no-store');
+      for (const bad of ['', 'xyz', '0'.repeat(65)]) {
+        assert.equal((await call(port, 'POST', '/uc-lan.php', { body: bad, raw: true })).status, 400, bad);
+      }
+      assert.equal((await call(port, 'PUT', '/uc-lan.php', { body: '0'.repeat(64), raw: true })).status, 405);
     } finally {
       child.kill();
+    }
+
+    // Outside the allowed ranges, the PHP signer refuses, for IPv4 and IPv6 ranges alike
+    for (const cidrs of ['10.0.0.0/8', '10.0.0.0/8, fd00::/8', '127.0.0.2/32']) {
+      const res2 = await issue({ runtime: 'php', allowedCidrs: cidrs });
+      const dir2 = fs.mkdtempSync(path.join(tmpDir, 'php-'));
+      fs.writeFileSync(path.join(dir2, 'uc-lan.php'), res2.json.code);
+      const port2 = await freePort();
+      const child2 = spawn('php', ['-S', `127.0.0.1:${port2}`, '-t', dir2]);
+      try {
+        await new Promise((r) => setTimeout(r, 500));
+        assert.equal((await call(port2, 'GET', '/uc-lan.php')).status, 403, cidrs);
+        assert.equal((await call(port2, 'POST', '/uc-lan.php', { body: '0'.repeat(64), raw: true })).status, 403, cidrs);
+      } finally {
+        child2.kill();
+      }
+    }
+    // A /31 boundary inside the last byte
+    const res3 = await issue({ runtime: 'php', allowedCidrs: '127.0.0.0/31' });
+    const dir3 = fs.mkdtempSync(path.join(tmpDir, 'php-'));
+    fs.writeFileSync(path.join(dir3, 'uc-lan.php'), res3.json.code);
+    const port3 = await freePort();
+    const child3 = spawn('php', ['-S', `127.0.0.1:${port3}`, '-t', dir3]);
+    try {
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal((await call(port3, 'GET', '/uc-lan.php')).status, 200);
+    } finally {
+      child3.kill();
     }
   });
 });

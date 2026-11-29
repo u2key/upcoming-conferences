@@ -135,12 +135,18 @@ async function renderNavAuth() {
 
   el.innerHTML = `
     <span class="nav-user">${escapeHtml(user.fullName || user.username)}
-      ${user.lanLogin ? '<span class="badge badge-hidden">LAN端末</span>' : ''}
+      ${user.lanLogin ? '<span class="badge badge-hidden">自動ログイン</span>' : ''}
       ${user.isAdmin ? '<span class="badge badge-pending">admin</span>' : ''}
     </span>
     ${adminLink}
-    <a class="btn btn-sm" href="/password.html">パスワード変更</a>
-    <button type="button" class="btn btn-ghost btn-sm" id="btn-logout">ログアウト</button>
+    ${
+      // A LAN auto-login is a shared account with no password to change. It
+      // offers logging in as someone instead of logging out.
+      user.lanLogin
+        ? '<a class="btn btn-sm" href="/login.html">ログイン</a>'
+        : `<a class="btn btn-sm" href="/password.html">パスワード変更</a>
+    <button type="button" class="btn btn-ghost btn-sm" id="btn-logout">ログアウト</button>`
+    }
     ${THEME_BUTTON}
   `;
   setupThemeButton();
