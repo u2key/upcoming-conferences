@@ -19,6 +19,7 @@ process.env.SMTP_HOST = '';
 process.env.WATCH_DELAY_MS = '0';
 process.env.WATCH_AI_DELAY_MS = '0';
 process.env.WATCH_MAX_AI_CALLS = '3';
+process.env.LLM_READS_PER_HOUR = '1000';
 process.env.UC_TEST_ALLOW_PRIVATE_FETCH = '1'; // the test sites run on localhost
 delete process.env.ANTHROPIC_API_KEY;
 delete process.env.ANTHROPIC_AUTH_TOKEN;
@@ -413,7 +414,7 @@ describe('suggestions', () => {
         : { conferences: [] };
     };
 
-    await watcher.runAll();
+    await watcher.runAll({ probe: false });
     const asked = calls.filter((c) => contentOf(c).includes('Watched 2027')).length;
     assert.equal(asked, 1);
     const update = (await pending()).find((s) => s.conferenceId === conf.id);
@@ -421,12 +422,12 @@ describe('suggestions', () => {
 
     // Unchanged page: the model isn't asked again
     calls.length = 0;
-    await watcher.runAll();
+    await watcher.runAll({ probe: false });
     assert.equal(calls.filter((c) => contentOf(c).includes('Watched 2027')).length, 0);
 
     // Changed page: asked again; the same suggestion isn't stored twice
     pages.set('/watched/', { body: '<p>Abstract deadline: February 15, 2027 (final)</p>' });
-    await watcher.runAll();
+    await watcher.runAll({ probe: false });
     assert.equal(calls.filter((c) => contentOf(c).includes('Watched 2027')).length, 1);
     assert.equal((await pending()).filter((s) => s.conferenceId === conf.id).length, 1);
   });
@@ -591,6 +592,106 @@ describe('suggestions', () => {
     llm.setClientForTests(stub);
   });
 
+  it('suggests areas for series and tags for untagged conferences', async () => {
+    const tagged = await add({ name: 'TagSeries 2026', tag: 'tagseries', endDate: '2026-01-01' });
+    const tagged2 = await add({ name: 'TagSeries 2027', tag: 'tagseries', startDate: '2027-06-01' });
+    const loose = await add({ name: 'TagSeries 2028 (no tag yet)', startDate: '2028-06-01' });
+    const fresh = await add({ name: 'Brand New Symposium 2027', startDate: '2027-08-01' });
+    const sent = [];
+    let answer = {};
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (!/organise the conference list/.test(req.config.systemInstruction)) {
+            return { candidates: [{ finishReason: 'STOP' }], text: '{"conferences":[]}' };
+          }
+          sent.push(JSON.parse(req.contents));
+          return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify(answer) };
+        },
+      },
+    });
+    answer = {
+      series_areas: [
+        { tag: 'tagseries', areas: ['計算機アーキテクチャ', '集積回路設計'] },
+        { tag: 'not-asked', areas: ['x'] }, // not in the request: ignored
+      ],
+      conference_tags: [
+        { id: loose.id, tag: 'tagseries' },
+        { id: fresh.id, tag: 'BNS' },
+        { id: tagged.id, tag: 'hijack' }, // already tagged: ignored
+      ],
+    };
+    const run = async () => {
+      const res = await request('POST', '/api/suggestions/tagging', { cookie: admin });
+      assert.equal(res.status, 202, JSON.stringify(res.json));
+      return res.json.jobId;
+    };
+    const result = async (jobId) => {
+      for (;;) {
+        const r = await request('GET', `/api/suggestions/jobs/${jobId}`, { cookie: admin });
+        if (r.json.status !== 'running') return r;
+      }
+    };
+    const done = await result(await run());
+    assert.equal(done.json.status, 'done');
+    assert.equal(done.json.created.length, 3);
+
+    // What was asked: the series without areas, the conferences without a tag, existing names to reuse
+    const asked = sent[0];
+    assert.ok(asked.series_without_areas.some((s) => s.tag === 'tagseries' && s.names[0] === 'TagSeries 2027'));
+    assert.ok(asked.conferences_without_tag.some((c) => c.id === fresh.id));
+    assert.ok(asked.existing_tags.includes('tagseries'));
+    assert.ok(Array.isArray(asked.existing_areas));
+
+    const mine = (await pending()).filter((s) => s.kind === 'tagging');
+    const areasFor = mine.find((s) => s.fields.areas);
+    assert.equal(areasFor.conferenceId, tagged2.id, 'the latest edition stands for the series');
+    assert.match(areasFor.evidence, /全2件/);
+    // Applying sets the areas of the whole series
+    await request('POST', `/api/suggestions/${areasFor.id}/apply`, { cookie: admin });
+    for (const c of [tagged, tagged2]) {
+      assert.deepEqual((await request('GET', `/api/conferences/${c.id}`)).json.conference.areas, ['計算機アーキテクチャ', '集積回路設計']);
+    }
+    // A conference joining a series takes its areas
+    const join = mine.find((s) => s.conferenceId === loose.id);
+    assert.match(join.evidence, /既存のシリーズ/);
+    await request('POST', `/api/suggestions/${join.id}/apply`, { cookie: admin });
+    const joined = (await request('GET', `/api/conferences/${loose.id}`)).json.conference;
+    assert.equal(joined.tag, 'tagseries');
+    assert.deepEqual(joined.areas, ['計算機アーキテクチャ', '集積回路設計']);
+
+    // Waiting suggestions are not asked about again; dismissed ones may come back
+    const newTag = mine.find((s) => s.conferenceId === fresh.id);
+    sent.length = 0;
+    await result(await run());
+    assert.ok(!sent[0] || !sent[0].conferences_without_tag.some((c) => c.id === fresh.id), 'a waiting suggestion is not asked again');
+    await request('POST', `/api/suggestions/${newTag.id}/dismiss`, { cookie: admin });
+    sent.length = 0;
+    answer = { series_areas: [], conference_tags: [{ id: fresh.id, tag: 'BNS' }] };
+    const again = await result(await run());
+    assert.ok(sent[0].conferences_without_tag.some((c) => c.id === fresh.id));
+    assert.equal(again.json.created.length, 1, 'the same suggestion again after a dismissal');
+
+    // The daily check asks too, but leaves alone what was asked within 30 days, by anyone
+    await request('POST', `/api/suggestions/${again.json.created[0].id}/dismiss`, { cookie: admin });
+    const late = await add({ name: 'Late Workshop 2027', startDate: '2027-10-01' });
+    answer = { series_areas: [], conference_tags: [{ id: late.id, tag: 'LW' }] };
+    sent.length = 0;
+    const report = await watcher.runAll({ pages: false });
+    assert.equal(report.tagged, 1);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].conferences_without_tag.some((c) => c.id === late.id));
+    assert.ok(!sent[0].conferences_without_tag.some((c) => c.id === fresh.id), 'asked by a person just now');
+    sent.length = 0;
+    await request('POST', `/api/suggestions/${(await pending()).find((s) => s.kind === 'tagging').id}/dismiss`, { cookie: admin });
+    await watcher.runAll({ pages: false });
+    assert.equal(sent.length, 0, 'the daily check waits 30 days before asking about the same thing');
+
+    // Not for people who aren't logged in
+    assert.equal((await request('POST', '/api/suggestions/tagging')).status, 401);
+    llm.setClientForTests(stub);
+  });
+
   it('keeps the daily check within its AI budget, rotating through pages', async () => {
     getDb().prepare('DELETE FROM page_checks').run();
     for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {
@@ -610,16 +711,16 @@ describe('suggestions', () => {
       await add({ name: `Budget ${n} 2027`, startDate: '2027-09-01', website: `${base}/budget${n}/` });
     }
 
-    const first = await watcher.runAll();
+    const first = await watcher.runAll({ probe: false });
     assert.equal(first.aiCalls, 3, 'WATCH_MAX_AI_CALLS is 3 in this test');
     assert.equal(first.deferred, 2);
     assert.equal(read.length, 3);
 
     // Next run: the two left over first, then nothing more since the rest are unchanged
-    const second = await watcher.runAll();
+    const second = await watcher.runAll({ probe: false });
     assert.equal(second.aiCalls, 2);
     assert.deepEqual(new Set(read).size, 5, 'every page read once over the two runs');
-    assert.equal((await watcher.runAll()).aiCalls, 0, 'unchanged pages cost nothing');
+    assert.equal((await watcher.runAll({ probe: false })).aiCalls, 0, 'unchanged pages cost nothing');
     for (const n of [1, 2, 3, 4, 5]) pages.delete(`/budget${n}/`);
     llm.setClientForTests(stub);
   });

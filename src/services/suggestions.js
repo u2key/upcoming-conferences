@@ -12,7 +12,7 @@ const { getDb } = require('../db/database');
 const conferences = require('./conferences');
 const llm = require('./llm');
 
-const KINDS = ['text', 'next_url', 'page_update'];
+const KINDS = ['text', 'next_url', 'page_update', 'tagging'];
 const DATE_FIELDS = ['applicationDeadline', 'abstractDeadline', 'manuscriptDeadline', 'startDate', 'endDate'];
 // An update only touches facts about the edition; identity fields stay as they are
 const UPDATE_FIELDS = { text: [...DATE_FIELDS, 'location', 'website'], page_update: [...DATE_FIELDS, 'location'] };
@@ -104,14 +104,13 @@ function fingerprintOf(kind, conferenceId, payload) {
  * Store a suggestion unless the same one is already waiting or was turned down.
  * @returns {object|null} the stored suggestion, or null when it was a duplicate
  */
-function store({ kind, conferenceId = null, fields, source = '', evidence = '', userId = null }) {
+function store({ kind, conferenceId = null, fields, source = '', evidence = '', userId = null, againAfterDismissal = false }) {
   if (!KINDS.includes(kind)) throw new Error(`unknown suggestion kind: ${kind}`);
   const payload = { fields };
   const fingerprint = fingerprintOf(kind, conferenceId, payload);
   const db = getDb();
-  const seen = db
-    .prepare(`SELECT id FROM suggestions WHERE fingerprint = ? AND status IN ('pending', 'dismissed')`)
-    .get(fingerprint);
+  const statuses = againAfterDismissal ? `('pending')` : `('pending', 'dismissed')`;
+  const seen = db.prepare(`SELECT id FROM suggestions WHERE fingerprint = ? AND status IN ${statuses}`).get(fingerprint);
   if (seen) return null;
   const result = db
     .prepare(
@@ -247,6 +246,100 @@ function apply(id, userId) {
   return conference;
 }
 
+const TAGGING_ASK_AGAIN_DAYS = 30;
+const MAX_SERIES_PER_ASK = 60;
+const MAX_UNTAGGED_PER_ASK = 40;
+
+/**
+ * Ask the AI for areas of series that have none and tags for conferences
+ * without one, and store what it proposes as 'tagging' suggestions.
+ * Targets with a waiting suggestion are left out; a turned-down one may be
+ * suggested again. The daily check (`fromWatcher`) skips what it asked
+ * within the last 30 days, so it doesn't repeat itself every day.
+ */
+async function suggestTagging({ userId = null, purpose = 'read', fromWatcher = false } = {}) {
+  const db = getDb();
+  const all = conferences.list({ includeHidden: true });
+  const tags = conferences.listTags({ includeHidden: true });
+  const vocabulary = [...new Set(tags.flatMap((t) => t.areas))].sort();
+  const handled = new Set(
+    db.prepare(`SELECT source FROM suggestions WHERE kind = 'tagging' AND status = 'pending'`).all().map((r) => r.source)
+  );
+  const recentlyAsked = new Set(
+    fromWatcher
+      ? db.prepare(`SELECT key FROM tagging_asked WHERE asked_at >= datetime('now', ?)`).all(`-${TAGGING_ASK_AGAIN_DAYS} days`).map((r) => r.key)
+      : []
+  );
+  const open = (key) => !handled.has(`tagging:${key}`) && !recentlyAsked.has(key);
+  const byDate = (a, b) => (b.startDate || b.endDate || '').localeCompare(a.startDate || a.endDate || '');
+
+  const series = tags
+    .filter((t) => !t.areas.length && open(`tag:${t.tag}`))
+    .slice(0, MAX_SERIES_PER_ASK)
+    .map((t) => {
+      const editions = all.filter((c) => c.tag === t.tag).sort(byDate);
+      return { tag: t.tag, names: editions.slice(0, 5).map((c) => c.name), website: (editions.find((c) => c.website) || {}).website || '' };
+    });
+  const untagged = all
+    .filter((c) => !c.tag && open(`conf:${c.id}`))
+    .slice(0, MAX_UNTAGGED_PER_ASK)
+    .map((c) => ({ id: c.id, name: c.name, type: c.type, website: c.website }));
+  if (!series.length && !untagged.length) return { created: [], found: 0, model: null, nothingToAsk: true };
+
+  const answer = await llm.suggestTagging({
+    series,
+    untagged,
+    tags: tags.map((t) => t.tag),
+    areas: vocabulary,
+    purpose,
+  });
+  const ask = db.prepare(`INSERT INTO tagging_asked (key) VALUES (?) ON CONFLICT(key) DO UPDATE SET asked_at = datetime('now')`);
+  for (const s of series) ask.run(`tag:${s.tag}`);
+  for (const c of untagged) ask.run(`conf:${c.id}`);
+
+  const created = [];
+  const asked = new Set(series.map((s) => s.tag));
+  for (const { tag, areas } of answer.seriesAreas) {
+    if (!asked.has(tag)) continue; // only the series that were asked about
+    let normalized;
+    try {
+      normalized = conferences.normalizeAreas(Array.isArray(areas) ? areas : []).split(',').filter(Boolean);
+    } catch {
+      continue;
+    }
+    if (!normalized.length) continue;
+    const editions = all.filter((c) => c.tag === tag).sort(byDate);
+    // Areas belong to the tag: applying to one edition sets them for the series
+    const stored = store({
+      kind: 'tagging',
+      conferenceId: editions[0].id,
+      fields: { areas: normalized },
+      source: `tagging:tag:${tag}`,
+      evidence: `タグ「${tag}」の全${editions.length}件に反映されます`,
+      userId,
+      againAfterDismissal: true,
+    });
+    if (stored) created.push(stored);
+  }
+  const askedIds = new Set(untagged.map((c) => c.id));
+  for (const { id, tag } of answer.conferenceTags) {
+    const value = shortText(tag, 100);
+    if (!askedIds.has(id) || !value || value === conferences.UNSET_AREA) continue;
+    const series = tags.find((t) => t.tag === value);
+    const stored = store({
+      kind: 'tagging',
+      conferenceId: id,
+      fields: { tag: value },
+      source: `tagging:conf:${id}`,
+      evidence: series ? `既存のシリーズ「${value}」（${series.count}件）に加わります` : '新しいタグです',
+      userId,
+      againAfterDismissal: true,
+    });
+    if (stored) created.push(stored);
+  }
+  return { created, found: answer.seriesAreas.length + answer.conferenceTags.length, model: answer.model };
+}
+
 module.exports = {
   KINDS,
   MAX_TEXT_LENGTH,
@@ -255,6 +348,7 @@ module.exports = {
   suggestFromProposal,
   knownConferences,
   fromText,
+  suggestTagging,
   listPending,
   getById,
   apply,

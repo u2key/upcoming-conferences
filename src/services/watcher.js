@@ -262,6 +262,21 @@ async function useAiCall(report) {
   return true;
 }
 
+/** Propose areas and tags for what lacks them, in one AI call. */
+async function suggestTags(report) {
+  if (!llm.isEnabled() || report.llmStopped) return;
+  if (!(await useAiCall(report))) return;
+  try {
+    const result = await suggestions.suggestTagging({ purpose: 'watch', fromWatcher: true });
+    if (result.nothingToAsk) report.aiCalls -= 1; // no call was made
+    report.suggested += result.created.length;
+    report.tagged = result.created.length;
+  } catch (err) {
+    report.errors.push(`タグ付け: ${err.message}`);
+    if (err.rateLimited) report.llmStopped = true;
+  }
+}
+
 /** One full pass. Concurrent calls return null instead of running twice. */
 async function runAll({ probe = true, pages = true } = {}) {
   if (running) return null;
@@ -272,6 +287,8 @@ async function runAll({ probe = true, pages = true } = {}) {
   try {
     if (probe) await probeNextEditions({ robotsCache, report, pause });
     if (pages) await checkPages({ robotsCache, report, pause });
+    // Once a day, last, so the pages get the AI budget first
+    if (probe) await suggestTags(report);
   } finally {
     running = false;
   }

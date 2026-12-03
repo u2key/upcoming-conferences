@@ -750,7 +750,7 @@ function onTableClick(e) {
 
 /* ---------- Suggestions ---------- */
 
-const SUGGESTION_KINDS = { text: '文章から', next_url: '次回のページ', page_update: 'サイトの更新' };
+const SUGGESTION_KINDS = { text: '文章から', next_url: '次回のページ', page_update: 'サイトの更新', tagging: 'タグ・分野' };
 const FIELD_LABELS = {
   name: '学会名',
   type: '区分',
@@ -794,7 +794,9 @@ function renderSuggestions() {
           (key) => `<tr><th>${FIELD_LABELS[key]}</th>${isNew ? '' : `<td>${escapeHtml(formatFieldValue(key, s.current[key]))}</td>`}<td class="suggest-new">${escapeHtml(formatFieldValue(key, s.fields[key]))}</td></tr>`
         )
         .join('');
-      const source = /^https?:\/\//.test(s.source)
+      const source = s.kind === 'tagging'
+        ? 'AIによる分類'
+        : /^https?:\/\//.test(s.source)
         ? `<a href="${escapeHtml(s.source)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.source)}</a>`
         : escapeHtml(s.source);
       return `<article class="suggestion" data-id="${s.id}">
@@ -821,7 +823,7 @@ async function loadSuggestions() {
   }
   const read = document.getElementById('btn-suggest-read');
   const text = document.getElementById('suggest-text');
-  read.disabled = text.disabled = !suggestionState.llmEnabled;
+  read.disabled = text.disabled = document.getElementById('btn-suggest-tagging').disabled = !suggestionState.llmEnabled;
   document.getElementById('suggest-llm-hint').textContent = suggestionState.llmEnabled
     ? `貼り付けた文章はAI（${suggestionState.llmProvider}）に送られて読み取られます。メールアドレスと電話番号は送る前に伏せます。読み取った内容は提案として下に並び、確認してから反映します。`
     : '文章からの読み取りは、サーバーにAIのAPIキーが設定されると使えます。サイトの確認による提案は届きます。';
@@ -832,6 +834,21 @@ async function loadSuggestions() {
       ? `最終確認: ${run.day}`
       : '';
   renderSuggestions();
+}
+
+/**
+ * Work runs in the background on the server, past any proxy's time limit;
+ * ask for its result every two seconds until it is done.
+ */
+async function waitForJob(jobId, onTick) {
+  const started = Date.now();
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const result = await api(`/api/suggestions/jobs/${jobId}`);
+    if (result.status !== 'running') return result;
+    if (Date.now() - started > 5 * 60 * 1000) throw new Error('処理が終わりませんでした。しばらくしてから「更新の提案」を開き直してください');
+    onTick(Math.round((Date.now() - started) / 1000));
+  }
 }
 
 /** Open the edit form filled in with a suggestion, so it can be adjusted before saving. */
@@ -875,6 +892,27 @@ function setupSuggestions() {
     }
   });
 
+  const tagging = document.getElementById('btn-suggest-tagging');
+  tagging.addEventListener('click', async () => {
+    tagging.disabled = true;
+    status.textContent = 'AIがタグと分野を考えています…';
+    try {
+      const { jobId } = await api('/api/suggestions/tagging', { method: 'POST' });
+      const result = await waitForJob(jobId, (seconds) => {
+        status.textContent = `AIがタグと分野を考えています…（${seconds}秒）`;
+      });
+      const by = result.model ? `（${result.model}）` : '';
+      status.textContent = result.nothingToAsk
+        ? 'タグと分野はすべて設定済みか、確認待ちです。'
+        : by + (result.created.length ? `${result.created.length}件の提案を作りました。内容を確認してください。` : '提案できるものはありませんでした。');
+      await loadSuggestions();
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      tagging.disabled = !suggestionState.llmEnabled;
+    }
+  });
+
   const read = document.getElementById('btn-suggest-read');
   read.addEventListener('click', async () => {
     const text = document.getElementById('suggest-text');
@@ -885,17 +923,10 @@ function setupSuggestions() {
     read.disabled = true;
     status.textContent = '読み取り中です…（数十秒かかることがあります）';
     try {
-      // The read runs in the background on the server; ask for its result until it is done
       const { jobId } = await api('/api/suggestions/from-text', { method: 'POST', body: { text: text.value } });
-      const started = Date.now();
-      let result;
-      for (;;) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        result = await api(`/api/suggestions/from-text/${jobId}`);
-        if (result.status !== 'running') break;
-        if (Date.now() - started > 5 * 60 * 1000) throw new Error('読み取りが終わりませんでした。しばらくしてから「更新の提案」を開き直してください');
-        status.textContent = `読み取り中です…（${Math.round((Date.now() - started) / 1000)}秒）`;
-      }
+      const result = await waitForJob(jobId, (seconds) => {
+        status.textContent = `読み取り中です…（${seconds}秒）`;
+      });
       text.value = '';
       const by = result.model ? `（${result.model}）` : '';
       status.textContent = by + (result.created.length

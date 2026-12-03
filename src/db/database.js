@@ -34,6 +34,22 @@ function migrateOperationLogsActions(database, schema) {
   })();
 }
 
+/** Older databases don't allow 'tagging' suggestions; rebuild the table from schema.sql, keeping every row. */
+function migrateSuggestionKinds(database, schema) {
+  const row = database.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'suggestions'").get();
+  if (!row || row.sql.includes("'tagging'")) return;
+  const columns = 'id, kind, conference_id, payload, source, evidence, fingerprint, status, created_by, created_at, resolved_by, resolved_at';
+  database.transaction(() => {
+    database.exec(`
+      DROP INDEX IF EXISTS idx_suggestions_status;
+      DROP INDEX IF EXISTS idx_suggestions_fingerprint;
+      ALTER TABLE suggestions RENAME TO suggestions_legacy;
+    `);
+    database.exec(schema);
+    database.exec(`INSERT INTO suggestions (${columns}) SELECT ${columns} FROM suggestions_legacy; DROP TABLE suggestions_legacy;`);
+  })();
+}
+
 /**
  * Open (or create) the SQLite database and apply schema.
  * @returns {import('better-sqlite3').Database}
@@ -77,6 +93,7 @@ function getDb() {
       }
     }
     migrateOperationLogsActions(db, schema);
+    migrateSuggestionKinds(db, schema);
     reconcileTagAreas(db);
     migrateLanLogin(db, schema);
   } catch (e) {

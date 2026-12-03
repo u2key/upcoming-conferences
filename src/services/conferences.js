@@ -478,5 +478,6 @@ module.exports = {
   listMissingTags,
   listTags,
   normalizeAreas,
+  UNSET_AREA,
   COLUMNS,
 };

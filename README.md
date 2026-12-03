@@ -198,6 +198,7 @@ GET /api/conferences/calendar.ics
 - POST `/api/suggestions/from-text` — 文章（`{ "text": "..." }`、3万文字まで）から提案を作る。1人1時間30回まで
 - POST `/api/suggestions/:id/apply` — 提案どおりに反映（通常の追加・更新として操作ログに残る）
 - POST `/api/suggestions/:id/dismiss` — 却下（同じ提案は再び作られない）
+- POST `/api/suggestions/tagging` — 分野が未設定のシリーズと、タグのない学会について、AI に分野・タグを提案させる（結果は GET `/api/suggestions/jobs/:jobId`）。却下した提案も、ボタンを押せば再び提案されうる。毎日のサイト確認でも新しい対象があれば尋ねる（同じ対象は30日間自動では尋ねない）
 - POST `/api/suggestions/check` — サイトの確認を今すぐ実行（管理者のみ）
 
 サイトの確認について:

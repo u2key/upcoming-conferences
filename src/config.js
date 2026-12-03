@@ -56,6 +56,8 @@ module.exports = {
     geminiApiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
     claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
     effort: process.env.LLM_EFFORT || 'medium',
+    // AI requests one person may start in an hour (text reading and tagging together)
+    readsPerHour: parseInt(process.env.LLM_READS_PER_HOUR || '30', 10),
   },
   /** Daily check of conference websites for next editions and changes. */
   watch: {

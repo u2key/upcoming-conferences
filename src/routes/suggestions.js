@@ -5,6 +5,7 @@ const express = require('express');
 const suggestions = require('../services/suggestions');
 const watcher = require('../services/watcher');
 const llm = require('../services/llm');
+const config = require('../config');
 const conferences = require('../services/conferences');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 
@@ -19,7 +20,7 @@ router.setBroadcast = (fn) => {
 router.use(requireAuth);
 
 /** Reading text costs money per request, so each user gets a modest hourly allowance. */
-const TEXT_READS_PER_HOUR = 30;
+const TEXT_READS_PER_HOUR = config.llm.readsPerHour;
 const textReads = new Map();
 function allowTextRead(userId) {
   const now = Date.now();
@@ -67,33 +68,47 @@ function dropOldJobs() {
   for (const [id, job] of jobs) if (now - job.createdAt > JOB_TTL_MS) jobs.delete(id);
 }
 
+/** Run work in the background for a user; returns the job's id. */
+function startJob(userId, work) {
+  const jobId = crypto.randomUUID();
+  const job = { userId, status: 'running', createdAt: Date.now() };
+  jobs.set(jobId, job);
+  work().then(
+    (result) => Object.assign(job, { status: 'done', result }),
+    (err) => Object.assign(job, { status: 'failed', error: { status: err.status || 500, message: err.message } })
+  );
+  return jobId;
+}
+
+const hasRunningJob = (userId) => [...jobs.values()].some((job) => job.userId === userId && job.status === 'running');
+
 /** POST /api/suggestions/from-text — body: { text }. Returns 202 { jobId }. */
 router.post('/from-text', (req, res) => {
   try {
     dropOldJobs();
     if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（GEMINI_API_KEY）' });
     const text = suggestions.readableText(req.body && req.body.text);
-    if ([...jobs.values()].some((job) => job.userId === req.user.id && job.status === 'running')) {
-      return res.status(409).json({ error: '前の読み取りがまだ終わっていません' });
-    }
+    if (hasRunningJob(req.user.id)) return res.status(409).json({ error: '前の読み取りがまだ終わっていません' });
     if (!allowTextRead(req.user.id)) {
       return res.status(429).json({ error: `読み取りは1時間に${TEXT_READS_PER_HOUR}回までです` });
     }
-    const jobId = crypto.randomUUID();
-    const job = { userId: req.user.id, status: 'running', createdAt: Date.now() };
-    jobs.set(jobId, job);
-    suggestions.fromText(text, req.user.id).then(
-      (result) => Object.assign(job, { status: 'done', result }),
-      (err) => Object.assign(job, { status: 'failed', error: { status: err.status || 500, message: err.message } })
-    );
-    res.status(202).json({ jobId });
+    res.status(202).json({ jobId: startJob(req.user.id, () => suggestions.fromText(text, req.user.id)) });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }
 });
 
-/** GET /api/suggestions/from-text/:jobId — { status: 'running' } until done, then the result */
-router.get('/from-text/:jobId', (req, res) => {
+/** POST /api/suggestions/tagging — ask the AI for missing areas and tags. Returns 202 { jobId }. */
+router.post('/tagging', (req, res) => {
+  dropOldJobs();
+  if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（GEMINI_API_KEY）' });
+  if (hasRunningJob(req.user.id)) return res.status(409).json({ error: '前の読み取りがまだ終わっていません' });
+  if (!allowTextRead(req.user.id)) return res.status(429).json({ error: `AIの利用は1時間に${TEXT_READS_PER_HOUR}回までです` });
+  res.status(202).json({ jobId: startJob(req.user.id, () => suggestions.suggestTagging({ userId: req.user.id })) });
+});
+
+/** GET /api/suggestions/jobs/:jobId (and the older /from-text/:jobId) — { status: 'running' } until done, then the result */
+router.get(['/jobs/:jobId', '/from-text/:jobId'], (req, res) => {
   const job = jobs.get(req.params.jobId);
   if (!job || job.userId !== req.user.id) return res.status(404).json({ error: '読み取りの記録が見つかりません' });
   res.set('Cache-Control', 'private, no-store');
