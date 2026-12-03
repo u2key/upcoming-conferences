@@ -125,26 +125,55 @@ function redactPersonalInfo(text) {
     .replace(/((?:tel|phone|fax|mobile|電話|携帯|ファックス|ＴＥＬ|ＦＡＸ)\s*(?:番号)?\s*[:：.]?\s*)[+＋(（]?[\d０-９][\d０-９\s()（）+.-]{6,}[\d０-９]/gi, '$1[電話番号]');
 }
 
-/** The Gemini SDK needs Node.js 22 or later. */
-const GEMINI_MIN_NODE = 22;
+const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1/models';
+const GEMINI_TIMEOUT_MS = 120000;
+
+/**
+ * A minimal Gemini client over the REST API, so the app runs on any Node.js
+ * with fetch rather than the Node 22 the official SDK needs. It sends the same
+ * request the SDK (@google/genai 3.7) sends; test/suggestions.test.js pins it.
+ * Errors carry .status and the response body as the message, like the SDK's.
+ */
+function geminiRestClient(apiKey) {
+  return {
+    models: {
+      async generateContent({ model, contents, config: options }) {
+        if (!/^[\w.-]+$/.test(model)) throw failure(`GEMINI_MODEL の値が不正です（${model}）`, 503);
+        const body = {
+          contents: [{ parts: [{ text: contents }], role: 'user' }],
+          systemInstruction: { parts: [{ text: options.systemInstruction }], role: 'user' },
+          generationConfig: {
+            maxOutputTokens: options.maxOutputTokens,
+            responseMimeType: options.responseMimeType,
+            responseJsonSchema: options.responseJsonSchema,
+          },
+        };
+        const res = await fetch(`${GEMINI_ENDPOINT}/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        });
+        const raw = await res.text();
+        if (!res.ok) throw Object.assign(new Error(raw), { status: res.status });
+        const data = JSON.parse(raw);
+        const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+        // Thought summaries are not the answer
+        const text = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+        return { ...data, text };
+      },
+    },
+  };
+}
 
 function geminiClient() {
-  const major = Number(process.versions.node.split('.')[0]);
-  if (major < GEMINI_MIN_NODE) {
-    throw failure(`Gemini を使うには Node.js ${GEMINI_MIN_NODE} 以上が必要です（サーバーは ${process.version}）`, 503);
-  }
-  let GoogleGenAI;
-  try {
-    ({ GoogleGenAI } = require('@google/genai'));
-  } catch (err) {
-    console.error('[llm] cannot load @google/genai:', err.message);
-    throw failure('サーバーに Gemini 用のライブラリがありません。npm ci を実行して再起動してください', 503);
-  }
-  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  if (typeof fetch !== 'function') throw failure(`Gemini を使うには Node.js 18 以上が必要です（サーバーは ${process.version}）`, 503);
+  return geminiRestClient(process.env.GEMINI_API_KEY);
 }
 
 /** A network failure's own code (ENOTFOUND, ETIMEDOUT, ...), which says far more than "fetch failed". */
 function networkCode(err) {
+  if (err && err.name === 'TimeoutError') return 'TIMEOUT';
   for (let e = err, depth = 0; e && depth < 4; e = e.cause, depth += 1) {
     if (typeof e.code === 'string') return e.code;
   }
@@ -274,5 +303,6 @@ module.exports = {
   redactPersonalInfo,
   outputSchema,
   setClientForTests,
+  geminiRestClient,
   SYSTEM_PROMPT,
 };

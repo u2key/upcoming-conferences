@@ -281,6 +281,43 @@ describe('suggestions', () => {
     llm.setClientForTests(stub);
   });
 
+  it('calls the Gemini REST API as the official SDK does', async () => {
+    const realFetch = global.fetch;
+    const sent = [];
+    let next = { status: 200, body: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'plan', thought: true }, { text: '{"conferences":[]}' }] } }] } };
+    global.fetch = async (url, init) => {
+      sent.push({ url: String(url), init });
+      return new Response(JSON.stringify(next.body), { status: next.status, headers: { 'Content-Type': 'application/json' } });
+    };
+    try {
+      const client = llm.geminiRestClient('the-key');
+      const res = await client.models.generateContent({
+        model: 'gemini-3.1-pro-preview',
+        contents: 'hello',
+        config: { systemInstruction: 'sys', responseMimeType: 'application/json', responseJsonSchema: { type: 'object' }, maxOutputTokens: 16384 },
+      });
+      assert.equal(res.text, '{"conferences":[]}', 'thought parts are not the answer');
+      assert.equal(sent[0].url, 'https://generativelanguage.googleapis.com/v1/models/gemini-3.1-pro-preview:generateContent');
+      assert.equal(sent[0].init.method, 'POST');
+      assert.equal(sent[0].init.headers['x-goog-api-key'], 'the-key');
+      assert.ok(!sent[0].url.includes('the-key'), 'the key never goes in the URL');
+      // The body @google/genai 3.7.0 sends for the same call, key order included
+      assert.equal(
+        sent[0].init.body,
+        JSON.stringify({
+          contents: [{ parts: [{ text: 'hello' }], role: 'user' }],
+          systemInstruction: { parts: [{ text: 'sys' }], role: 'user' },
+          generationConfig: { maxOutputTokens: 16384, responseMimeType: 'application/json', responseJsonSchema: { type: 'object' } },
+        })
+      );
+      next = { status: 400, body: { error: { code: 400, message: 'API key not valid. Please pass a valid API key.' } } };
+      await assert.rejects(client.models.generateContent({ model: 'm', contents: 'x', config: {} }), (err) => err.status === 400 && /API key not valid/.test(err.message));
+      await assert.rejects(client.models.generateContent({ model: '../evil', contents: 'x', config: {} }), /GEMINI_MODEL/);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
   it('moves the year in a URL forward', () => {
     assert.equal(watcher.nextEditionUrl('https://conf2025.org/2025/cfp', 2025), 'https://conf2026.org/2026/cfp');
     assert.equal(watcher.nextEditionUrl('https://www.icml25.org/', 2025), 'https://www.icml26.org/');

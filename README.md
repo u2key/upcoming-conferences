@@ -25,7 +25,7 @@
 
 ## 必要環境
 
-- Node.js 22 以上（Gemini 用ライブラリ `@google/genai` の要件）
+- Node.js 20 以上
 - npm
 - SQLite3（ローカルで動作するので別途 DB サーバは不要）
 
