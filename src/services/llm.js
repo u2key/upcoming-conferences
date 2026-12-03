@@ -195,6 +195,41 @@ function apiMessage(err) {
   return text;
 }
 
+/**
+ * What a 429 is about, from the error's details: which quota (per minute or
+ * per day, free tier or not), its limit, and how long to wait. Google's own
+ * message only says "you exceeded your current quota".
+ */
+function quotaExplanation(err) {
+  const text = String((err && err.message) || '');
+  let details = [];
+  try {
+    const body = JSON.parse(text.slice(text.indexOf('{')));
+    details = (body && body.error && Array.isArray(body.error.details) && body.error.details) || [];
+  } catch {
+    return null;
+  }
+  const violation = details
+    .filter((d) => /QuotaFailure$/.test(String(d['@type'])))
+    .flatMap((d) => d.violations || [])[0];
+  const retry = details.find((d) => /RetryInfo$/.test(String(d['@type'])));
+  const parts = [];
+  if (violation) {
+    const id = String(violation.quotaId || violation.quotaMetric || '');
+    const period = /PerDay/i.test(id) ? '1日あたり' : /PerMinute/i.test(id) ? '1分あたり' : '';
+    const tier = /FreeTier|free_tier/i.test(id + (violation.quotaMetric || '')) ? '無料枠' : '利用枠';
+    const model = violation.quotaDimensions && violation.quotaDimensions.model;
+    const limit = violation.quotaValue;
+    if (String(limit) === '0') {
+      parts.push(`${model || 'このモデル'} は${tier}では使えません（上限 0）。GEMINI_MODEL を別のモデルにしてください`);
+    } else {
+      parts.push(`${period}の${tier}を使い切りました${model ? `（${model}` : '（'}${limit ? `、上限 ${limit} 回` : ''}）`);
+    }
+  }
+  if (retry && retry.retryDelay) parts.push(`${retry.retryDelay} 後から再試行できます`);
+  return parts.length ? parts.join('。') : null;
+}
+
 async function callGemini(stub, system, user) {
   const client = stub || geminiClient();
   let response;
@@ -213,14 +248,15 @@ async function callGemini(stub, system, user) {
     const status = err && typeof err.status === 'number' ? err.status : null;
     const code = networkCode(err);
     const detail = apiMessage(err);
-    console.error('[llm] Gemini request failed:', status ?? '-', code ?? '-', detail);
+    console.error('[llm] Gemini request failed:', status ?? '-', code ?? '-', status === 429 ? String(err.message).slice(0, 2000) : detail);
     if (status === 401 || status === 403 || /API_KEY_INVALID|API key not valid|API key expired/i.test(String(err && err.message))) {
       throw failure('AIのAPIキーが無効です。.env の GEMINI_API_KEY を確認してください', 503);
     }
     if (status === 400) throw failure(`AIへのリクエストが受け付けられませんでした（${detail.slice(0, 200)}）`, 502);
     if (status === 429) {
       // Google's text says which limit (per minute or per day), which decides how long to wait
-      throw Object.assign(failure(`AIの利用上限に達しました（${detail.slice(0, 200)}）`, 503), { rateLimited: true });
+      const why = quotaExplanation(err) || detail.slice(0, 300);
+      throw Object.assign(failure(`AIの利用上限に達しました：${why}`, 503), { rateLimited: true });
     }
     if (status === 404) {
       throw failure(`AIのモデル（${config.llm.geminiModel}）が ${config.llm.geminiApiVersion} にありません。GEMINI_MODEL と GEMINI_API_VERSION を確認してください`, 503);

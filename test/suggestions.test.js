@@ -396,7 +396,25 @@ describe('suggestions', () => {
 
     const shown = await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'x' } });
     assert.equal(shown.status, 503);
-    assert.match(shown.json.error, /利用上限に達しました（Quota exceeded for metric: requests per day）/);
+    assert.match(shown.json.error, /利用上限に達しました：Quota exceeded for metric: requests per day/);
+
+    // The details say which quota; a limit of 0 means the model isn't in that tier at all
+    const quota = (id, value, delay) =>
+      Object.assign(
+        new Error(JSON.stringify({ error: { code: 429, message: 'You exceeded your current quota, please check your plan and billing details.', status: 'RESOURCE_EXHAUSTED', details: [
+          { '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests', quotaId: id, quotaDimensions: { location: 'global', model: 'gemini-3.1-pro' }, quotaValue: value }] },
+          { '@type': 'type.googleapis.com/google.rpc.Help', links: [] },
+          ...(delay ? [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: delay }] : []),
+        ] } })),
+        { status: 429 }
+      );
+    const said = async (error) => {
+      llm.setClientForTests({ models: { generateContent: async () => { throw error; } } });
+      return (await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'y' } })).json.error;
+    };
+    assert.match(await said(quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier', '0')), /gemini-3.1-pro は無料枠では使えません（上限 0）/);
+    assert.match(await said(quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier', '50')), /1日あたりの無料枠を使い切りました（gemini-3.1-pro、上限 50 回）/);
+    assert.match(await said(quota('GenerateRequestsPerMinutePerProjectPerModel-FreeTier', '5', '23s')), /1分あたりの無料枠を使い切りました.*23s 後から再試行できます/);
     for (const n of [1, 2, 3]) pages.delete(`/quota${n}/`);
     llm.setClientForTests(stub);
   });
