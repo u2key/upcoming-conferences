@@ -39,6 +39,8 @@ module.exports = {
     provider: process.env.LLM_PROVIDER || '',
     // Pro models aren't on the Gemini free tier; Flash is
     geminiModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+    // The daily check: a Flash-Lite model has a far larger free quota (about 500 calls a day)
+    geminiWatchModel: process.env.GEMINI_WATCH_MODEL || 'gemini-3.5-flash-lite',
     // v1beta serves preview models as well as every v1 model
     geminiApiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
     claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
@@ -50,10 +52,10 @@ module.exports = {
     hour: parseInt(process.env.WATCH_HOUR || '4', 10),
     maxPages: parseInt(process.env.WATCH_MAX_PAGES || '200', 10),
     delayMs: parseInt(process.env.WATCH_DELAY_MS || '2000', 10),
-    // The daily check's share of the AI quota (the Gemini free tier allows about 20 calls a day),
-    // and the wait between its calls (free tier: 5 a minute)
-    maxAiCalls: parseInt(process.env.WATCH_MAX_AI_CALLS || '5', 10),
-    aiDelayMs: parseInt(process.env.WATCH_AI_DELAY_MS || '15000', 10),
+    // AI calls the daily check may make, and the wait between them. Sized for the
+    // watch model's free tier (Flash-Lite: about 500 a day, 15 a minute)
+    maxAiCalls: parseInt(process.env.WATCH_MAX_AI_CALLS || '50', 10),
+    aiDelayMs: parseInt(process.env.WATCH_AI_DELAY_MS || '5000', 10),
   },
   /** Operation logs older than this many days are purged. */
   logRetentionDays: 90,

@@ -232,10 +232,13 @@ function quotaExplanation(err) {
   return parts.length ? parts.join('。') : null;
 }
 
-async function callGemini(stub, system, user) {
+async function callGemini(stub, system, user, purpose) {
+  // Free-tier quotas are per model, so the daily check uses its own model and leaves people theirs
+  const model = purpose === 'watch' ? config.llm.geminiWatchModel : config.llm.geminiModel;
+  const setting = purpose === 'watch' ? 'GEMINI_WATCH_MODEL' : 'GEMINI_MODEL';
   const client = stub || geminiClient();
   const params = {
-    model: config.llm.geminiModel,
+    model,
     contents: user,
     config: {
       systemInstruction: system,
@@ -274,7 +277,7 @@ async function callGemini(stub, system, user) {
       throw Object.assign(failure(`AIの利用上限に達しました：${why}`, 503), { rateLimited: true });
     }
     if (status === 404) {
-      throw failure(`AIのモデル（${config.llm.geminiModel}）が ${config.llm.geminiApiVersion} にありません。GEMINI_MODEL と GEMINI_API_VERSION を確認してください`, 503);
+      throw failure(`AIのモデル（${model}）が ${config.llm.geminiApiVersion} にありません。${setting} と GEMINI_API_VERSION を確認してください`, 503);
     }
     if (status === 500 || status === 503) throw failure('AIが混み合っています。しばらくしてから試してください', 503);
     if (status) throw failure(`AIの呼び出しに失敗しました（${status}）`, 502);
@@ -332,7 +335,7 @@ async function callClaude(stub, system, user) {
  *   web page belongs to, when checking one conference's own page.
  * @returns {Promise<object[]>} raw proposals, to be validated by the caller
  */
-async function extractConferences({ document, known = [], target = null }) {
+async function extractConferences({ document, known = [], target = null, purpose = 'read' }) {
   if (!isEnabled()) throw failure('AIによる読み取りが設定されていません（GEMINI_API_KEY）', 503);
   const today = new Date().toISOString().slice(0, 10);
   const reference = [
@@ -346,7 +349,8 @@ async function extractConferences({ document, known = [], target = null }) {
     .join('\n');
   const user = `${reference}\n\n<document>\n${fence(redactPersonalInfo(document))}\n</document>`;
   const stub = testStub ? testStub.stub : null;
-  const text = provider() === 'anthropic' ? await callClaude(stub, SYSTEM_PROMPT, user) : await callGemini(stub, SYSTEM_PROMPT, user);
+  const text =
+    provider() === 'anthropic' ? await callClaude(stub, SYSTEM_PROMPT, user) : await callGemini(stub, SYSTEM_PROMPT, user, purpose);
 
   let parsed;
   try {

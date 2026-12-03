@@ -92,6 +92,7 @@ async function probeNextEditions({ robotsCache, report, pause }) {
         const [first] = await llm.extractConferences({
           document: page.text,
           known: suggestions.knownConferences().filter((c) => c.tag === tag),
+          purpose: 'watch',
         });
         if (first) {
           const read = suggestions.sanitize(first).fields;
@@ -175,7 +176,7 @@ async function checkPages({ robotsCache, report, pause }) {
         endDate: conf.endDate,
         location: conf.location,
       };
-      const proposals = await llm.extractConferences({ document: page.text, known: [], target });
+      const proposals = await llm.extractConferences({ document: page.text, known: [], target, purpose: 'watch' });
       const proposal = proposals.find((p) => p.existing_id === conf.id) || proposals[0];
       report.read += 1;
       if (proposal && suggestions.suggestFromProposal(proposal, { kind: 'page_update', source: conf.website, targetId: conf.id })) {

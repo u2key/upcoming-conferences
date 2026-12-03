@@ -452,6 +452,21 @@ describe('suggestions', () => {
     llm.setClientForTests(stub);
   });
 
+  it('uses a separate model for the daily check, so people keep their quota', async () => {
+    const models = [];
+    llm.setClientForTests({
+      models: { generateContent: async (req) => { models.push(req.model); return { candidates: [{ finishReason: 'STOP' }], text: '{"conferences":[]}' }; } },
+    });
+    await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'manual read' } });
+    pages.set('/model-check/', { body: '<p>Model check</p>' });
+    await add({ name: 'Model Check 2027', startDate: '2027-09-01', website: `${base}/model-check/` });
+    await watcher.runAll();
+    assert.equal(models[0], 'gemini-3.8-flash');
+    assert.ok(models.length > 1 && models.slice(1).every((m) => m === 'gemini-3.5-flash-lite'), JSON.stringify(models));
+    pages.delete('/model-check/');
+    llm.setClientForTests(stub);
+  });
+
   it('keeps the daily check within its AI budget, rotating through pages', async () => {
     getDb().prepare('DELETE FROM page_checks').run();
     for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {
