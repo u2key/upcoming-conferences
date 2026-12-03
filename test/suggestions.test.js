@@ -536,7 +536,7 @@ describe('suggestions', () => {
     getDb().prepare('DELETE FROM page_checks').run();
     const report = await watcher.runAll();
     assert.equal(report.llmStopped, true);
-    assert.equal(tries, 3, 'one failed call per model in the check\'s chain, not one per page');
+    assert.equal(tries, 2, 'one failed call per model in the check\'s chain, not one per page');
     assert.match(report.errors.join('\n'), /requests per day/);
     // Nothing remembered, so the pages are read on the next run
     assert.equal(getDb().prepare('SELECT COUNT(*) AS c FROM page_checks').get().c, 0);
@@ -677,6 +677,10 @@ describe('suggestions', () => {
     const late = await add({ name: 'Late Workshop 2027', startDate: '2027-10-01' });
     answer = { series_areas: [], conference_tags: [{ id: late.id, tag: 'LW' }] };
     sent.length = 0;
+    // (the series without a next edition were searched for already, so the budget goes to tagging)
+    for (const { tag } of require('../src/services/conferences').listMissingTags()) {
+      getDb().prepare(`INSERT OR REPLACE INTO tagging_asked (key) VALUES (?)`).run(`search:${tag}`);
+    }
     const report = await watcher.runAll({ pages: false });
     assert.equal(report.tagged, 1);
     assert.equal(sent.length, 1);
@@ -788,6 +792,101 @@ describe('suggestions', () => {
     for (const path of ['/conf/', '/conf/cfp.html', '/conf/venue.html', '/private/dates.html', '/elsewhere/cfp.html']) pages.delete(path);
     pages.set('/robots.txt', { type: 'text/plain', body: 'User-agent: *\nDisallow: /private' });
     llm.setClientForTests(stub);
+  });
+
+  it('searches the web for a next edition whose URL changed completely, and checks its page', async () => {
+    const db = getDb();
+    // Only the series made here are searched
+    const markAsked = db.prepare(`INSERT OR REPLACE INTO tagging_asked (key) VALUES (?)`);
+    for (const { tag } of require('../src/services/conferences').listMissingTags()) markAsked.run(`search:${tag}`);
+    pages.set('/moved/home/', { body: '<html><title>Moved Symposium 2027</title><body>MOVSYM 2027, Sendai. <a href="/moved/cfp/">Call for Papers</a></body></html>' });
+    pages.set('/moved/cfp/', { body: '<p>Paper submission deadline: March 1, 2027</p>' });
+    pages.set('/fake/', { body: '<p>Some other event 2027</p>' }); // answers, but isn't this series
+    await add({ name: 'MOVSYM 2026', tag: 'movsym', startDate: '2026-06-01', endDate: '2026-06-03', website: `${base}/old-host/movsym/` });
+    await add({ name: 'Faker Conference 2026', tag: 'faker', startDate: '2026-06-01', endDate: '2026-06-03', website: `${base}/faker-old/` });
+
+    const searches = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (/next edition of an academic conference series/.test(req.config.systemInstruction)) {
+            searches.push(req);
+            if (req.model === 'gemini-3.5-flash-lite') throw Object.assign(new Error('{"error":{"message":"Search Grounding is not supported."}}'), { status: 400 });
+            const { last_edition: last } = JSON.parse(req.contents);
+            const website = last.tag === 'movsym' ? `${base}/moved/home/` : `${base}/fake/`;
+            return {
+              candidates: [{ finishReason: 'STOP' }],
+              text: `Here it is:\n\`\`\`json\n${JSON.stringify({ found: true, website, name: `${last.tag.toUpperCase()} 2027`, year: 2027, evidence: '公式サイトに2027年開催とあります' })}\n\`\`\``,
+            };
+          }
+          if (/organise the conference list/.test(req.config.systemInstruction)) {
+            return { candidates: [{ finishReason: 'STOP' }], text: '{"series_areas":[],"conference_tags":[]}' };
+          }
+          assert.match(req.contents, /moved\/cfp/, 'the CFP page it links to is read too');
+          return {
+            candidates: [{ finishReason: 'STOP' }],
+            text: JSON.stringify({ conferences: [proposal({ name: 'MOVSYM 2027', manuscript_deadline: '2027-03-01', location: '仙台', evidence: 'Paper submission deadline: March 1, 2027' })] }),
+          };
+        },
+      },
+    });
+    require('../src/config').watch.maxAiCalls = 10;
+    try {
+      const report = await watcher.runAll({ pages: false });
+      assert.equal(report.searched, 2, JSON.stringify(report));
+      assert.equal(report.found, 1);
+      assert.equal(report.unconfirmed, 1, 'a page that does not name the series is not suggested');
+      // A search goes with Google Search and without a response schema; a model that can't search is passed over
+      assert.deepEqual(searches[0].config.tools, [{ googleSearch: {} }]);
+      assert.equal(searches[0].config.responseJsonSchema, undefined);
+      assert.ok(searches.slice(1).every((r) => r.model === 'gemini-3.1-flash-lite'));
+
+      const found = (await pending()).filter((s) => s.kind === 'next_url' && s.fields.tag === 'movsym');
+      assert.equal(found.length, 1);
+      assert.equal(found[0].fields.website, `${base}/moved/home/`);
+      assert.equal(found[0].fields.manuscriptDeadline, '2027-03-01');
+      assert.match(found[0].evidence, /Google検索/);
+      assert.ok(!(await pending()).some((s) => s.fields && s.fields.tag === 'faker'));
+
+      // Not searched again for a while, and the model that can't search still reads text
+      searches.length = 0;
+      assert.equal((await watcher.runAll({ pages: false })).searched, 0);
+      assert.equal(searches.length, 0);
+    } finally {
+      require('../src/config').watch.maxAiCalls = 3;
+      for (const p of ['/moved/home/', '/moved/cfp/', '/fake/']) pages.delete(p);
+      llm.setClientForTests(stub);
+    }
+  });
+
+  it('keeps reading and tagging when only the search quota runs out', async () => {
+    await add({ name: 'NoQuota Meeting 2026', tag: 'noquota', startDate: '2026-05-01', endDate: '2026-05-02', website: `${base}/noquota-old/` });
+    const asked = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          asked.push(req.config.tools ? 'search' : 'read');
+          if (req.config.tools) throw Object.assign(new Error('{"error":{"code":429,"message":"You exceeded your current quota"}}'), { status: 429 });
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"series_areas":[],"conference_tags":[],"conferences":[]}' };
+        },
+      },
+    });
+    try {
+      const report = await watcher.runAll({ pages: false });
+      assert.equal(report.llmStopped, false);
+      assert.ok(report.errors.some((e) => /noquota の検索: AIのGoogle検索の利用上限/.test(e)), JSON.stringify(report.errors));
+      assert.equal(asked.filter((a) => a === 'search').length, 2, 'each watch model tried once, then searching stops for the run');
+    } finally {
+      llm.setClientForTests(stub); // also clears the rests
+    }
+  });
+
+  it('tells a page of this edition from others', () => {
+    const conf = { name: 'IEEE AICAS 2026' };
+    assert.ok(watcher.namesEdition('Welcome to AICAS 2027 in Tokyo', conf, 'aicas', 2027));
+    assert.ok(!watcher.namesEdition('Welcome to AICAS 2026', conf, 'aicas', 2027), 'the old year');
+    assert.ok(!watcher.namesEdition('Some conference 2027', conf, 'aicas', 2027), 'another series');
+    assert.ok(watcher.namesEdition('電子情報通信学会 総合大会 2027年3月', { name: '電子情報通信学会 総合大会 2026' }, '', 2027));
   });
 
   it('collects links from HTML', () => {

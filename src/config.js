@@ -51,7 +51,7 @@ module.exports = {
     geminiWatchModel: process.env.GEMINI_WATCH_MODEL || 'gemini-3.5-flash-lite',
     // Tried in order when a model is out of quota, busy or not served (each free-tier quota is per model)
     geminiFallbackModels: modelList(process.env.GEMINI_FALLBACK_MODELS, 'gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3-flash-preview,gemini-3.5-flash-lite'),
-    geminiWatchFallbackModels: modelList(process.env.GEMINI_WATCH_FALLBACK_MODELS, 'gemini-3.1-flash-lite,gemini-2.5-flash-lite'),
+    geminiWatchFallbackModels: modelList(process.env.GEMINI_WATCH_FALLBACK_MODELS, 'gemini-3.1-flash-lite'),
     // v1beta serves preview models as well as every v1 model
     geminiApiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
     claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
@@ -72,6 +72,8 @@ module.exports = {
     // watch model's free tier (Flash-Lite: about 500 a day, 15 a minute)
     maxAiCalls: parseInt(process.env.WATCH_MAX_AI_CALLS || '50', 10),
     aiDelayMs: parseInt(process.env.WATCH_AI_DELAY_MS || '5000', 10),
+    // series the daily check asks the AI to search the web for (Gemini only); each is asked again after 14 days
+    maxSearches: parseInt(process.env.WATCH_MAX_SEARCHES || '10', 10),
   },
   /** Operation logs older than this many days are purged. */
   logRetentionDays: 90,

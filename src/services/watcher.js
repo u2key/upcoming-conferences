@@ -135,52 +135,150 @@ async function probeNextEditions({ robotsCache, report, pause }) {
     // A site that answers every path (or redirects home) proves nothing; the page must name the new year
     if (!page.text || !page.text.includes(String(year + 1))) continue;
 
-    const fields = {
-      name: conf.name.includes(String(year)) ? conf.name.split(String(year)).join(String(year + 1)) : `${conf.name}（${year + 1}年）`,
-      type: conf.type,
-      tag,
-      website: candidate,
-      location: null,
-    };
-    let evidence = `${candidate} が見つかりました`;
-    if (llm.isEnabled() && !report.llmStopped && (await useAiCall(report))) {
-      try {
-        const [first] = await llm.extractConferences({
-          document: page.text,
-          known: suggestions.knownConferences().filter((c) => c.tag === tag),
-          purpose: 'watch',
-        });
-        if (first) {
-          const read = suggestions.sanitize(first).fields;
-          Object.assign(fields, read, { tag, website: candidate, type: read.type || conf.type });
-          if (first.evidence) evidence = first.evidence.slice(0, 300);
-        }
-      } catch (err) {
-        report.errors.push(`${candidate}: ${err.message}`);
-        if (err.rateLimited) report.llmStopped = true; // the URL is still suggested, without dates
-      }
+    if (await suggestNextEdition({ conf, tag, year: year + 1, url: candidate, text: page.text, evidence: `${candidate} が見つかりました`, report })) {
+      report.suggested += 1;
     }
-    for (const key of Object.keys(fields)) if (fields[key] == null) delete fields[key];
-    delete fields.areas; // the tag's areas apply
-    const stored = suggestions.suggestFromProposal(
-      {
-        existing_id: null,
-        name: fields.name,
-        type: fields.type,
-        application_deadline: fields.applicationDeadline ?? null,
-        abstract_deadline: fields.abstractDeadline ?? null,
-        manuscript_deadline: fields.manuscriptDeadline ?? null,
-        start_date: fields.startDate ?? null,
-        end_date: fields.endDate ?? null,
-        location: fields.location ?? null,
-        website: fields.website,
-        tag: fields.tag,
-        areas: [],
-        evidence,
-      },
-      { kind: 'next_url', source: candidate }
-    );
-    if (stored) report.suggested += 1;
+  }
+}
+
+/**
+ * Suggest a found next edition, with the dates the AI reads from its page
+ * when the budget allows. True when a new suggestion was stored.
+ */
+async function suggestNextEdition({ conf, tag, year, url, text, evidence, name = null, report }) {
+  const last = yearOf(conf);
+  const fields = {
+    name: name || (last && conf.name.includes(String(last)) ? conf.name.split(String(last)).join(String(year)) : `${conf.name}（${year}年）`),
+    type: conf.type,
+    tag,
+    website: url,
+    location: null,
+  };
+  if (llm.isEnabled() && !report.llmStopped && (await useAiCall(report))) {
+    try {
+      const [first] = await llm.extractConferences({
+        document: text,
+        known: suggestions.knownConferences().filter((c) => c.tag === tag),
+        purpose: 'watch',
+      });
+      if (first) {
+        const read = suggestions.sanitize(first).fields;
+        Object.assign(fields, read, { tag, website: url, type: read.type || conf.type });
+        if (first.evidence) evidence = `${evidence}。${first.evidence}`.slice(0, 300);
+      }
+    } catch (err) {
+      report.errors.push(`${url}: ${err.message}`);
+      if (err.rateLimited) report.llmStopped = true; // the URL is still suggested, without dates
+    }
+  }
+  for (const key of Object.keys(fields)) if (fields[key] == null) delete fields[key];
+  delete fields.areas; // the tag's areas apply
+  return !!suggestions.suggestFromProposal(
+    {
+      existing_id: null,
+      name: fields.name,
+      type: fields.type,
+      application_deadline: fields.applicationDeadline ?? null,
+      abstract_deadline: fields.abstractDeadline ?? null,
+      manuscript_deadline: fields.manuscriptDeadline ?? null,
+      start_date: fields.startDate ?? null,
+      end_date: fields.endDate ?? null,
+      location: fields.location ?? null,
+      website: fields.website,
+      tag: fields.tag,
+      areas: [],
+      evidence,
+    },
+    { kind: 'next_url', source: url }
+  );
+}
+
+const SEARCH_AGAIN_DAYS = 14;
+const squash = (text) => String(text || '').toLowerCase().replace(/[\s\u3000]+/g, ' ');
+const withoutYears = (name) => String(name || '').replace(/(?<!\d)(19|20)\d{2}(?!\d)|'\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
+
+/**
+ * Whether a page belongs to this series: it names the series (its tag, its
+ * name without the year, or an acronym in the name) and the given year.
+ */
+function namesEdition(text, conf, tag, year) {
+  const page = squash(text);
+  if (!page.includes(String(year))) return false;
+  const names = [tag, withoutYears(conf.name), ...(withoutYears(conf.name).match(/\b[A-Z][A-Za-z]*[A-Z][A-Za-z-]*\b/g) || [])];
+  return names.some((n) => squash(n).trim().length >= 3 && page.includes(squash(n).trim()));
+}
+
+/**
+ * Ask the AI to search the web for the next edition of each series still
+ * missing one, for when its URL changed beyond moving the year. A series is
+ * asked again only after SEARCH_AGAIN_DAYS, and an answer becomes a suggestion
+ * only once its page, opened here, names the series and the new year.
+ */
+async function searchNextEditions({ robotsCache, report, pause }) {
+  if (!llm.canSearch()) return;
+  const db = getDb();
+  const all = conferences.list({ includeHidden: true });
+  const knownSites = new Set(all.map((c) => c.website).filter(Boolean));
+  const recentlyAsked = new Set(
+    db.prepare(`SELECT key FROM tagging_asked WHERE key LIKE 'search:%' AND asked_at >= datetime('now', ?)`).all(`-${SEARCH_AGAIN_DAYS} days`).map((r) => r.key)
+  );
+  // A series that already has a next edition waiting for review needs no search
+  const pendingTags = new Set(
+    db
+      .prepare(`SELECT payload FROM suggestions WHERE kind = 'next_url' AND status = 'pending'`)
+      .all()
+      .map((r) => (JSON.parse(r.payload).fields || {}).tag)
+      .filter(Boolean)
+  );
+  const missing = conferences
+    .listMissingTags()
+    .filter(({ tag }) => !recentlyAsked.has(`search:${tag}`) && !pendingTags.has(tag))
+    .slice(0, config.watch.maxSearches);
+
+  for (const { tag, latest } of missing) {
+    if (report.llmStopped) break;
+    const conf = conferences.toPublic(latest);
+    const year = yearOf(conf);
+    if (!year) continue;
+    if (!(await useAiCall(report))) break;
+    report.searched += 1;
+    let found;
+    try {
+      found = await llm.findNextEdition({ name: conf.name, tag, year, website: conf.website || null, location: conf.location || null });
+    } catch (err) {
+      report.errors.push(`${tag} の検索: ${err.message}`);
+      if (err.rateLimited) {
+        if (!err.searchOnly) report.llmStopped = true;
+        break; // no more searches this run; reading and tagging go on when only searching ran out
+      }
+      continue;
+    }
+    db.prepare(`INSERT INTO tagging_asked (key) VALUES (?) ON CONFLICT(key) DO UPDATE SET asked_at = datetime('now')`).run(`search:${tag}`);
+    if (!found.found || !isHttp(found.website)) continue;
+    const nextYear = found.year && found.year > year && found.year <= year + 2 ? found.year : year + 1;
+    if (knownSites.has(found.website) || found.website === conf.website) continue;
+    if (db.prepare('SELECT 1 FROM suggestions WHERE source = ?').get(found.website)) continue;
+
+    let page;
+    try {
+      page = await readSite(found.website, { robotsCache, pause });
+    } catch (err) {
+      report.errors.push(`${found.website}: ${err.message}`);
+      await pause();
+      continue;
+    }
+    await pause();
+    const url = page.urls ? page.urls[0] : null; // where it landed after redirects
+    // The AI's answer is a lead only: the page itself must be this series' edition of that year
+    if (!page.text || !url || knownSites.has(url) || !namesEdition(page.text, conf, tag, nextYear)) {
+      report.unconfirmed += 1;
+      continue;
+    }
+    const evidence = `Google検索で ${url} が見つかりました${found.evidence ? `（${found.evidence}）` : ''}`;
+    if (await suggestNextEdition({ conf, tag, year: nextYear, url, text: page.text, evidence, name: found.name, report })) {
+      report.suggested += 1;
+      report.found += 1;
+    }
   }
 }
 
@@ -281,13 +379,27 @@ async function suggestTags(report) {
 async function runAll({ probe = true, pages = true } = {}) {
   if (running) return null;
   running = true;
-  const report = { probed: 0, checked: 0, pagesFollowed: 0, read: 0, suggested: 0, aiCalls: 0, deferred: 0, llmStopped: false, errors: [] };
+  const report = {
+    probed: 0,
+    searched: 0,
+    found: 0,
+    unconfirmed: 0,
+    checked: 0,
+    pagesFollowed: 0,
+    read: 0,
+    suggested: 0,
+    aiCalls: 0,
+    deferred: 0,
+    llmStopped: false,
+    errors: [],
+  };
   const robotsCache = new Map();
   const pause = () => sleep(config.watch.delayMs);
   try {
     if (probe) await probeNextEditions({ robotsCache, report, pause });
     if (pages) await checkPages({ robotsCache, report, pause });
-    // Once a day, last, so the pages get the AI budget first
+    // Once a day, after the pages, so they get the AI budget first
+    if (probe) await searchNextEditions({ robotsCache, report, pause });
     if (probe) await suggestTags(report);
   } finally {
     running = false;
@@ -348,4 +460,4 @@ function startWatcher() {
   setInterval(check, 30 * 60 * 1000).unref();
 }
 
-module.exports = { nextEditionUrl, cfpLinks, runAll, runIfDue, isRunning, lastRun, startWatcher };
+module.exports = { nextEditionUrl, cfpLinks, namesEdition, runAll, runIfDue, isRunning, lastRun, startWatcher };

@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS page_checks (
   checked_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- what the daily check already asked the AI to tag, so it isn't asked every day ('tag:X' or 'conf:N')
+-- what the daily check already asked the AI, so it isn't asked every day: tagging ('tag:X' or 'conf:N') and web searches for a next edition ('search:X')
 CREATE TABLE IF NOT EXISTS tagging_asked (
   key TEXT PRIMARY KEY,
   asked_at TEXT NOT NULL DEFAULT (datetime('now'))
