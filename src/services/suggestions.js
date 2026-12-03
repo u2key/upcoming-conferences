@@ -1,0 +1,241 @@
+'use strict';
+
+/**
+ * Suggested changes to conferences, from pasted text or from watching websites.
+ * Nothing here changes a conference until a person applies the suggestion,
+ * and applying goes through the normal create/update path, so it is validated
+ * and logged like any edit.
+ */
+
+const crypto = require('crypto');
+const { getDb } = require('../db/database');
+const conferences = require('./conferences');
+const llm = require('./llm');
+
+const KINDS = ['text', 'next_url', 'page_update'];
+const DATE_FIELDS = ['applicationDeadline', 'abstractDeadline', 'manuscriptDeadline', 'startDate', 'endDate'];
+// An update only touches facts about the edition; identity fields stay as they are
+const UPDATE_FIELDS = { text: [...DATE_FIELDS, 'location', 'website'], page_update: [...DATE_FIELDS, 'location'] };
+const MAX_TEXT_LENGTH = 30000;
+
+function failure(message, status) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+const validDate = (value) => {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value ? value : null;
+};
+const shortText = (value, max) => (typeof value === 'string' && value.trim() && value.trim().length <= max ? value.trim() : null);
+const httpUrl = (value) => {
+  const text = shortText(value, 500);
+  try {
+    return text && /^https?:$/.test(new URL(text).protocol) ? text : null;
+  } catch {
+    return null;
+  }
+};
+
+/** A model's proposal turned into validated conference fields; anything invalid is dropped. */
+function sanitize(proposal) {
+  const fields = {
+    name: shortText(proposal.name, 200),
+    type: ['domestic', 'international'].includes(proposal.type) ? proposal.type : null,
+    applicationDeadline: validDate(proposal.application_deadline),
+    abstractDeadline: validDate(proposal.abstract_deadline),
+    manuscriptDeadline: validDate(proposal.manuscript_deadline),
+    startDate: validDate(proposal.start_date),
+    endDate: validDate(proposal.end_date),
+    location: shortText(proposal.location, 200),
+    website: httpUrl(proposal.website),
+    tag: shortText(proposal.tag, 100),
+    areas: null,
+  };
+  if (Array.isArray(proposal.areas) && proposal.areas.length) {
+    try {
+      fields.areas = conferences.normalizeAreas(proposal.areas).split(',').filter(Boolean);
+    } catch {
+      fields.areas = null; // too many or too long: leave them to a person
+    }
+  }
+  if (fields.startDate && fields.endDate && fields.endDate < fields.startDate) fields.endDate = null;
+  for (const key of Object.keys(fields)) if (fields[key] === null) delete fields[key];
+  return {
+    existingId: Number.isInteger(proposal.existing_id) ? proposal.existing_id : null,
+    fields,
+    evidence: typeof proposal.evidence === 'string' ? proposal.evidence.slice(0, 300) : '',
+  };
+}
+
+const sameValue = (a, b) => (Array.isArray(a) || Array.isArray(b) ? (a || []).join(',') === (b || []).join(',') : (a || '') === (b || ''));
+
+/** Fields of `fields` that differ from the conference, limited to what this kind may change. */
+function changesFor(current, fields, kind) {
+  const changes = {};
+  for (const key of UPDATE_FIELDS[kind] || UPDATE_FIELDS.text) {
+    if (fields[key] !== undefined && !sameValue(fields[key], current[key])) changes[key] = fields[key];
+  }
+  return changes;
+}
+
+function fingerprintOf(kind, conferenceId, payload) {
+  const ordered = Object.fromEntries(Object.entries(payload.fields).sort(([a], [b]) => a.localeCompare(b)));
+  return crypto.createHash('sha256').update(JSON.stringify([kind, conferenceId, ordered])).digest('hex');
+}
+
+/**
+ * Store a suggestion unless the same one is already waiting or was turned down.
+ * @returns {object|null} the stored suggestion, or null when it was a duplicate
+ */
+function store({ kind, conferenceId = null, fields, source = '', evidence = '', userId = null }) {
+  if (!KINDS.includes(kind)) throw new Error(`unknown suggestion kind: ${kind}`);
+  const payload = { fields };
+  const fingerprint = fingerprintOf(kind, conferenceId, payload);
+  const db = getDb();
+  const seen = db
+    .prepare(`SELECT id FROM suggestions WHERE fingerprint = ? AND status IN ('pending', 'dismissed')`)
+    .get(fingerprint);
+  if (seen) return null;
+  const result = db
+    .prepare(
+      `INSERT INTO suggestions (kind, conference_id, payload, source, evidence, fingerprint, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(kind, conferenceId, JSON.stringify(payload), source, evidence, fingerprint, userId);
+  return getById(result.lastInsertRowid);
+}
+
+/**
+ * Turn a sanitized proposal into a suggestion: changes to a known conference,
+ * or a new one. Proposals that change nothing, or would duplicate an existing
+ * conference, are skipped.
+ */
+function suggestFromProposal(proposal, { kind, source = '', userId = null, targetId = null }) {
+  const { existingId, fields, evidence } = sanitize(proposal);
+  const id = targetId ?? existingId;
+  const current = id != null ? conferences.getById(id) : null;
+  if (current) {
+    const changes = changesFor(current, fields, kind);
+    if (!Object.keys(changes).length) return null;
+    return store({ kind, conferenceId: current.id, fields: changes, source, evidence, userId });
+  }
+  if (targetId != null || !fields.name) return null;
+  const all = conferences.list({ includeHidden: true });
+  const duplicate = all.some(
+    (c) => c.name.toLowerCase() === fields.name.toLowerCase() || (fields.website && c.website === fields.website)
+  );
+  if (duplicate) return null;
+  // Areas belong to the tag; a new edition of a known series takes them from there
+  if (fields.tag && all.some((c) => c.tag === fields.tag)) delete fields.areas;
+  return store({ kind, fields, source, evidence, userId });
+}
+
+/** Compact records the model can match a document against. */
+function knownConferences() {
+  return conferences.list({ includeHidden: true }).map((c) => ({
+    id: c.id,
+    name: c.name,
+    tag: c.tag,
+    startDate: c.startDate,
+    endDate: c.endDate,
+    website: c.website,
+  }));
+}
+
+/** Read pasted text (an email, a page) and store what it would change. */
+async function fromText(text, userId) {
+  const document = typeof text === 'string' ? text.trim() : '';
+  if (!document) throw failure('文章を入力してください', 400);
+  if (document.length > MAX_TEXT_LENGTH) throw failure(`文章は${MAX_TEXT_LENGTH}文字までです`, 400);
+  const proposals = await llm.extractConferences({ document, known: knownConferences() });
+  const created = [];
+  for (const proposal of proposals) {
+    const suggestion = suggestFromProposal(proposal, { kind: 'text', source: '貼り付けた文章', userId });
+    if (suggestion) created.push(suggestion);
+  }
+  return { created, found: proposals.length };
+}
+
+function toPublic(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    kind: row.kind,
+    conferenceId: row.conference_id,
+    fields: JSON.parse(row.payload).fields,
+    source: row.source,
+    evidence: row.evidence,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function getById(id) {
+  return toPublic(getDb().prepare('SELECT * FROM suggestions WHERE id = ?').get(id));
+}
+
+/** Waiting suggestions, each with the conference as it is now. Ones whose conference is gone are dropped. */
+function listPending() {
+  const db = getDb();
+  const rows = db.prepare(`SELECT * FROM suggestions WHERE status = 'pending' ORDER BY id DESC`).all();
+  const result = [];
+  for (const row of rows) {
+    const suggestion = toPublic(row);
+    if (suggestion.conferenceId != null) {
+      suggestion.current = conferences.getById(suggestion.conferenceId);
+      if (!suggestion.current) {
+        db.prepare(`UPDATE suggestions SET status = 'dismissed', resolved_at = datetime('now') WHERE id = ?`).run(row.id);
+        continue;
+      }
+    }
+    result.push(suggestion);
+  }
+  return result;
+}
+
+function pendingOrFail(id) {
+  const suggestion = getById(id);
+  if (!suggestion) throw failure('提案が見つかりません', 404);
+  if (suggestion.status !== 'pending') throw failure('この提案は処理済みです', 409);
+  return suggestion;
+}
+
+function resolve(id, status, userId) {
+  pendingOrFail(id);
+  getDb()
+    .prepare(`UPDATE suggestions SET status = ?, resolved_by = ?, resolved_at = datetime('now') WHERE id = ?`)
+    .run(status, userId, id);
+  return getById(id);
+}
+
+/** Apply as suggested. A new conference needs its type; without one, the form is the way. */
+function apply(id, userId) {
+  const suggestion = pendingOrFail(id);
+  let conference;
+  if (suggestion.conferenceId != null) {
+    conference = conferences.update(suggestion.conferenceId, suggestion.fields, userId);
+  } else {
+    if (!suggestion.fields.type) {
+      throw failure('国内・国際の区分が分かりません。「フォームで確認」から区分を選んで登録してください', 400);
+    }
+    conference = conferences.create(suggestion.fields, userId);
+  }
+  resolve(id, 'applied', userId);
+  return conference;
+}
+
+module.exports = {
+  KINDS,
+  MAX_TEXT_LENGTH,
+  sanitize,
+  suggestFromProposal,
+  knownConferences,
+  fromText,
+  listPending,
+  getById,
+  apply,
+  resolve,
+};

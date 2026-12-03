@@ -13,10 +13,12 @@ const SqliteSessionStore = require('./middleware/session-store');
 const { loadUser } = require('./middleware/auth');
 const { attachSocket } = require('./socket');
 const notifications = require('./services/notifications');
+const watcher = require('./services/watcher');
 
 const authRoutes = require('./routes/auth');
 const conferenceRoutes = require('./routes/conferences');
 const adminRoutes = require('./routes/admin');
+const suggestionRoutes = require('./routes/suggestions');
 
 // Ensure DB + default admin exist
 getDb();
@@ -28,6 +30,7 @@ const { broadcastConferences } = attachSocket(server);
 
 conferenceRoutes.setBroadcast(broadcastConferences);
 adminRoutes.setBroadcast(broadcastConferences);
+suggestionRoutes.setBroadcast(broadcastConferences);
 
 const sessionStore = new SqliteSessionStore();
 // Periodically clean expired sessions
@@ -80,6 +83,7 @@ app.use(loadUser);
 app.use('/api/auth', authRoutes);
 app.use('/api/conferences', conferenceRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/suggestions', suggestionRoutes);
 
 // Health check
 app.get('/api/health', (_req, res) => {
@@ -107,6 +111,7 @@ function start() {
     console.log(`  env=${config.nodeEnv}  db=${config.dbPath}`);
   });
   notifications.startScheduler();
+  watcher.startWatcher();
 }
 
 if (require.main === module) {

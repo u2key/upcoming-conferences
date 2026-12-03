@@ -556,6 +556,7 @@ function setupSorting() {
 /* ---------- Modal form ---------- */
 
 function openModal(conference) {
+  pendingSuggestionId = null; // set again by openSuggestionInForm when it opens the form
   const backdrop = document.getElementById('modal-backdrop');
   const form = document.getElementById('conf-form');
   const title = document.getElementById('modal-title');
@@ -633,6 +634,12 @@ async function onSubmitForm(e) {
       await api(`/api/conferences/${id}`, { method: 'PUT', body });
     } else {
       await api('/api/conferences', { method: 'POST', body });
+    }
+    if (pendingSuggestionId != null) {
+      const suggestionId = pendingSuggestionId;
+      pendingSuggestionId = null;
+      await api(`/api/suggestions/${suggestionId}/applied`, { method: 'POST' }).catch(console.error);
+      loadSuggestions();
     }
     closeModal();
     await loadConferences();
@@ -741,6 +748,182 @@ function onTableClick(e) {
   }
 }
 
+/* ---------- Suggestions ---------- */
+
+const SUGGESTION_KINDS = { text: '文章から', next_url: '次回のページ', page_update: 'サイトの更新' };
+const FIELD_LABELS = {
+  name: '学会名',
+  type: '区分',
+  tag: 'タグ',
+  areas: '分野',
+  applicationDeadline: '申込期限',
+  abstractDeadline: '抄録提出期限',
+  manuscriptDeadline: '原稿提出期限',
+  startDate: '開始日',
+  endDate: '終了日',
+  location: '場所',
+  website: 'ウェブサイト',
+};
+let suggestionState = { suggestions: [], llmEnabled: false };
+let pendingSuggestionId = null; // a suggestion being saved through the form
+
+function formatFieldValue(key, value) {
+  if (value == null || value === '' || (Array.isArray(value) && !value.length)) return '—';
+  if (key === 'type') return value === 'domestic' ? '国内' : '国際';
+  if (Array.isArray(value)) return value.join(', ');
+  return String(value);
+}
+
+function renderSuggestions() {
+  const list = document.getElementById('suggest-list');
+  const items = suggestionState.suggestions;
+  const badge = document.getElementById('suggestion-count');
+  badge.hidden = !items.length;
+  badge.textContent = items.length;
+  if (!items.length) {
+    list.innerHTML = '<p class="hint">確認待ちの提案はありません。</p>';
+    return;
+  }
+  list.innerHTML = items
+    .map((s) => {
+      const isNew = s.conferenceId == null;
+      const title = isNew ? `新規: ${s.fields.name || '（名前なし）'}` : s.current.name;
+      const rows = Object.keys(FIELD_LABELS)
+        .filter((key) => s.fields[key] !== undefined)
+        .map(
+          (key) => `<tr><th>${FIELD_LABELS[key]}</th>${isNew ? '' : `<td>${escapeHtml(formatFieldValue(key, s.current[key]))}</td>`}<td class="suggest-new">${escapeHtml(formatFieldValue(key, s.fields[key]))}</td></tr>`
+        )
+        .join('');
+      const source = /^https?:\/\//.test(s.source)
+        ? `<a href="${escapeHtml(s.source)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.source)}</a>`
+        : escapeHtml(s.source);
+      return `<article class="suggestion" data-id="${s.id}">
+        <div class="suggestion-head"><span class="badge badge-pending">${SUGGESTION_KINDS[s.kind] || s.kind}</span> <strong>${escapeHtml(title)}</strong></div>
+        <div class="hint">出典: ${source}${s.evidence ? `<br>「${escapeHtml(s.evidence)}」` : ''}</div>
+        <table class="suggest-table"><thead><tr><th>項目</th>${isNew ? '' : '<th>現在</th>'}<th>提案</th></tr></thead><tbody>${rows}</tbody></table>
+        <div class="suggest-actions">
+          <button type="button" class="btn btn-sm" data-suggest="apply">適用</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-suggest="form">フォームで確認</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-suggest="dismiss">却下</button>
+        </div>
+      </article>`;
+    })
+    .join('');
+}
+
+async function loadSuggestions() {
+  if (!currentUser) return;
+  try {
+    suggestionState = await api('/api/suggestions');
+  } catch (err) {
+    console.error(err);
+    return;
+  }
+  const read = document.getElementById('btn-suggest-read');
+  const text = document.getElementById('suggest-text');
+  read.disabled = text.disabled = !suggestionState.llmEnabled;
+  if (!suggestionState.llmEnabled) {
+    document.getElementById('suggest-llm-hint').textContent =
+      '文章からの読み取りは、サーバーにAIのAPIキーが設定されると使えます。サイトの確認による提案は届きます。';
+  }
+  const run = suggestionState.lastRun;
+  document.getElementById('watch-status').textContent = suggestionState.watching
+    ? 'サイトを確認中です…'
+    : run
+      ? `最終確認: ${run.day}`
+      : '';
+  renderSuggestions();
+}
+
+/** Open the edit form filled in with a suggestion, so it can be adjusted before saving. */
+function openSuggestionInForm(s) {
+  document.getElementById('suggest-modal-backdrop').hidden = true;
+  if (s.conferenceId != null) {
+    openModal({ ...s.current, ...s.fields });
+  } else {
+    openModal({ type: 'international', ...s.fields });
+    document.getElementById('conf-form').elements.id.value = '';
+    document.getElementById('modal-title').textContent = '提案から学会情報を追加';
+  }
+  pendingSuggestionId = s.id;
+}
+
+function setupSuggestions() {
+  const button = document.getElementById('btn-suggestions');
+  if (!currentUser) return;
+  button.hidden = false;
+  const backdrop = document.getElementById('suggest-modal-backdrop');
+  const status = document.getElementById('suggest-status');
+  const close = () => {
+    backdrop.hidden = true;
+  };
+  button.addEventListener('click', () => {
+    backdrop.hidden = false;
+    status.textContent = '';
+    loadSuggestions();
+  });
+  document.getElementById('btn-close-suggest').addEventListener('click', close);
+  closeOnBackdropClick(backdrop, close);
+
+  const watchNow = document.getElementById('btn-watch-now');
+  watchNow.hidden = !currentUser.isAdmin;
+  watchNow.addEventListener('click', async () => {
+    try {
+      await api('/api/suggestions/check', { method: 'POST' });
+      document.getElementById('watch-status').textContent = 'サイトの確認を始めました。数分後に開き直してください。';
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  const read = document.getElementById('btn-suggest-read');
+  read.addEventListener('click', async () => {
+    const text = document.getElementById('suggest-text');
+    if (!text.value.trim()) {
+      status.textContent = '文章を貼り付けてください。';
+      return;
+    }
+    read.disabled = true;
+    status.textContent = '読み取り中です…（数十秒かかることがあります）';
+    try {
+      const result = await api('/api/suggestions/from-text', { method: 'POST', body: { text: text.value } });
+      text.value = '';
+      status.textContent = result.created.length
+        ? `${result.created.length}件の提案を作りました。内容を確認してください。`
+        : result.found
+          ? '読み取った情報は、登録済みの内容と同じでした。'
+          : '学会の情報は見つかりませんでした。';
+      await loadSuggestions();
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      read.disabled = !suggestionState.llmEnabled;
+    }
+  });
+
+  document.getElementById('suggest-list').addEventListener('click', async (e) => {
+    const action = e.target.closest('[data-suggest]');
+    if (!action) return;
+    const id = Number(action.closest('.suggestion').dataset.id);
+    const s = suggestionState.suggestions.find((x) => x.id === id);
+    if (!s) return;
+    if (action.dataset.suggest === 'form') {
+      openSuggestionInForm(s);
+      return;
+    }
+    action.disabled = true;
+    try {
+      await api(`/api/suggestions/${id}/${action.dataset.suggest === 'apply' ? 'apply' : 'dismiss'}`, { method: 'POST' });
+      await Promise.all([loadSuggestions(), loadConferences()]);
+    } catch (err) {
+      alert(err.message);
+      action.disabled = false;
+    }
+  });
+
+  loadSuggestions();
+}
+
 /** The dialog that builds a subscription URL for calendar apps. */
 function setupCalendarModal() {
   const backdrop = document.getElementById('calendar-modal-backdrop');
@@ -813,6 +996,7 @@ function setupEditorUI() {
     });
   }
   setupCalendarModal();
+  setupSuggestions();
   setupAreaFilter();
   document.getElementById('btn-api').addEventListener('click', (e) => {
     // In a frame, leave it rather than replacing the embedded list
@@ -956,6 +1140,7 @@ function setupEditorUI() {
     if (e.key !== 'Escape' || e.isComposing) return;
     if (!document.getElementById('modal-backdrop').hidden) requestCloseModal();
     else if (!hiddenBackdrop.hidden) closeHiddenModal();
+    else if (!document.getElementById('suggest-modal-backdrop').hidden) document.getElementById('suggest-modal-backdrop').hidden = true;
     else document.getElementById('calendar-modal-backdrop').hidden = true;
   });
 
@@ -1048,7 +1233,8 @@ async function main() {
   scheduleDailyReload(1, () => {
     const modal = document.getElementById('modal-backdrop');
     const hiddenModal = document.getElementById('hidden-modal-backdrop');
-    return (modal && !modal.hidden) || (hiddenModal && !hiddenModal.hidden);
+    const suggestModal = document.getElementById('suggest-modal-backdrop');
+    return (modal && !modal.hidden) || (hiddenModal && !hiddenModal.hidden) || (suggestModal && !suggestModal.hidden);
   });
 }
 

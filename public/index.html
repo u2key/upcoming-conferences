@@ -34,6 +34,7 @@
       <button id="btn-view-hidden" class="btn btn-secondary btn-sm" hidden style="margin-left:0.6rem">非表示学会を表示</button>
       <button id="btn-calendar" type="button" class="btn btn-secondary btn-sm">カレンダーに追加</button>
       <a id="btn-api" class="btn btn-secondary btn-sm" href="/api.html">公開API</a>
+      <button id="btn-suggestions" type="button" class="btn btn-secondary btn-sm" hidden>更新の提案<span id="suggestion-count" class="count-badge" hidden></span></button>
       <label id="notify-toggle" class="toggle-row notify-toggle" hidden>
         <input type="checkbox" id="notify-checkbox" />
         未登録の学会の通知メールを受け取る
@@ -194,6 +195,30 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" id="btn-close-hidden">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Suggestions: read text, review suggested changes -->
+  <div class="modal-backdrop" id="suggest-modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="suggest-modal-title">
+      <h3 id="suggest-modal-title">更新の提案</h3>
+      <div class="modal-body">
+        <div class="form-field">
+          <label for="suggest-text">メールやWebページの文章から読み取る</label>
+          <textarea id="suggest-text" rows="6" maxlength="30000" placeholder="CFPのメールや学会ページの文章を貼り付けてください"></textarea>
+          <div class="hint" id="suggest-llm-hint">貼り付けた文章はAI（Anthropic社のClaude）に送られて読み取られます。読み取った内容は提案として下に並び、確認してから反映します。</div>
+        </div>
+        <div class="suggest-actions">
+          <button type="button" class="btn" id="btn-suggest-read">読み取る</button>
+          <span id="suggest-status" class="hint" role="status"></span>
+        </div>
+        <div id="suggest-list" class="suggest-list"></div>
+      </div>
+      <div class="modal-footer">
+        <span id="watch-status" class="hint"></span>
+        <button type="button" class="btn btn-secondary" id="btn-watch-now" hidden>今すぐサイトを確認</button>
+        <button type="button" class="btn btn-secondary" id="btn-close-suggest">閉じる</button>
       </div>
     </div>
   </div>

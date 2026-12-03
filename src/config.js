@@ -33,6 +33,18 @@ module.exports = {
     timeZone: process.env.NOTIFICATION_TIMEZONE || 'Asia/Tokyo',
     hour: parseInt(process.env.NOTIFICATION_HOUR || '9', 10),
   },
+  /** Reading conference information from text with Claude. Off without an API key. */
+  llm: {
+    model: process.env.LLM_MODEL || 'claude-opus-5-5',
+    effort: process.env.LLM_EFFORT || 'medium',
+  },
+  /** Daily check of conference websites for next editions and changes. */
+  watch: {
+    enabled: process.env.WATCH_ENABLED !== 'false',
+    hour: parseInt(process.env.WATCH_HOUR || '4', 10),
+    maxPages: parseInt(process.env.WATCH_MAX_PAGES || '200', 10),
+    delayMs: parseInt(process.env.WATCH_DELAY_MS || '2000', 10),
+  },
   /** Operation logs older than this many days are purged. */
   logRetentionDays: 90,
 };

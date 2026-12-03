@@ -112,6 +112,45 @@ CREATE TABLE IF NOT EXISTS lan_login (
   FOREIGN KEY (issued_by) REFERENCES users(id)
 );
 
+-- suggested changes to conferences, applied only when a person accepts them
+CREATE TABLE IF NOT EXISTS suggestions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK (kind IN ('text', 'next_url', 'page_update')),
+  -- the conference to change; NULL suggests a new one
+  conference_id INTEGER,
+  payload TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  evidence TEXT NOT NULL DEFAULT '',
+  -- identifies the same suggestion again, so a dismissed one isn't made twice
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'applied', 'dismissed')),
+  created_by INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_by INTEGER,
+  resolved_at TEXT,
+  FOREIGN KEY (created_by) REFERENCES users(id),
+  FOREIGN KEY (resolved_by) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_suggestions_status ON suggestions(status);
+CREATE INDEX IF NOT EXISTS idx_suggestions_fingerprint ON suggestions(fingerprint);
+
+-- the last version of each conference page that was read, so unchanged pages aren't read again
+CREATE TABLE IF NOT EXISTS page_checks (
+  conference_id INTEGER PRIMARY KEY,
+  url TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- one row per day the website check ran (YYYY-MM-DD in the notification time zone)
+CREATE TABLE IF NOT EXISTS watch_runs (
+  day TEXT PRIMARY KEY,
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  summary TEXT
+);
+
 -- express-session store (connect-sqlite3 compatible shape, managed manually)
 CREATE TABLE IF NOT EXISTS sessions (
   sid TEXT PRIMARY KEY,

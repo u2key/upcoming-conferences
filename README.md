@@ -13,6 +13,7 @@
 - LAN内ログイン: LAN内サーバに置いた署名用コード（PHP または Node.js）で、LAN内の端末がパスワードなしで編集者としてログイン（管理コンソールで発行・無効化。12時間で自動ログアウト）
 - ダークモード（OS 設定に追従、ヘッダーで切り替え可能）
 - 学会の分野（複数可）。分野はタグごとに共通で、フォームにタグを入力すると自動で反映され、保存すると同じタグの全レコードが更新される。一覧のチェックボックスで表示を絞り込み。iframe 用に `?areas=機械学習,ネットワーク&theme=dark` で初期状態を指定可能（iframe 内の既定はライト表示）
+- 更新の提案（ログイン時）: CFPメールなどの文章を貼り付けるとAI（Claude）が学会情報を読み取り、変更点を提案。毎日、学会サイトも確認し、前回のURLの年を1つ進めたページが見つかれば次回開催を、未開催の学会のページが変わっていれば日程の変更を提案。提案は確認してから反映する
 - 学会はタグ（tag）で識別。タグ単位で「全レコードが非表示」の場合に通知を表示
 - 未登録の学会の登録を促す通知メール（毎月第1月曜日に自動送信、管理コンソールからプレビュー付きで手動送信。受信はユーザごとに選択可能でデフォルトはオン）
 - サーバ側で SameSite=None; Secure 指定のクロスサイト cookie を有効化可能（iframe 埋め込み対応）
@@ -64,6 +65,12 @@ SMTP / メール関連
 クロスサイト cookie（iframe 埋め込み時）
 - CROSS_SITE_COOKIES=true   # SameSite=None; Secure を付与（secure=true も有効化）
 - COOKIE_PARTITIONED=true   # オプション: Partitioned 属性を Set-Cookie に付与（実験的）
+
+更新の提案（AIによる読み取り・サイトの確認）
+- ANTHROPIC_API_KEY=（文章の読み取りとサイトの変更確認に必要。未設定ならその2つは無効で、次回URLの確認だけ動く）
+- LLM_MODEL=claude-opus-5-5 / LLM_EFFORT=medium
+- WATCH_ENABLED=true / WATCH_HOUR=4（毎日この時刻以降に1回、NOTIFICATION_TIMEZONE 基準）
+- WATCH_MAX_PAGES=200 / WATCH_DELAY_MS=2000（1回に確認するページ数の上限と、アクセスの間隔）
 
 通知メール
 - NOTIFICATION_TIMEZONE=Asia/Tokyo   # 第1月曜日の判定に使うタイムゾーン
@@ -179,6 +186,18 @@ GET /api/conferences/calendar.ics
 - PUT `/api/auth/notification-preference` — 自分の通知メールの受信設定（認証。`{ "notifyEmail": true|false }`）
 - GET `/api/admin/notifications` — 通知メールのプレビュー・受信者・送信履歴（管理者のみ。送信はしない）
 - POST `/api/admin/notifications/send` — 通知メールの手動送信（管理者のみ。未登録タグまたは受信者がなければ 409）
+
+更新の提案（すべてログインが必要）:
+- GET `/api/suggestions` — 確認待ちの提案
+- POST `/api/suggestions/from-text` — 文章（`{ "text": "..." }`、3万文字まで）から提案を作る。1人1時間30回まで
+- POST `/api/suggestions/:id/apply` — 提案どおりに反映（通常の追加・更新として操作ログに残る）
+- POST `/api/suggestions/:id/dismiss` — 却下（同じ提案は再び作られない）
+- POST `/api/suggestions/check` — サイトの確認を今すぐ実行（管理者のみ）
+
+サイトの確認について:
+- 外部サイトへのアクセスは `robots.txt` に従い、間隔をあけて行います（User-Agent: `UpcomingConferencesBot`）。
+- サーバから内部ネットワーク（プライベート・ループバック・リンクローカルなどのアドレス）へは接続しません。リダイレクト先も含め、名前解決後のアドレスで確認します。
+- 貼り付けた文章と学会ページの本文は Anthropic の API に送られます。AI の出力は日付・URL などをサーバで検証し、提案として保存するだけで、学会情報を直接は変更しません。
 
 通知メールの自動送信:
 - 第1月曜日の NOTIFICATION_HOUR 時以降に送信します。送信済みの月は `notification_runs` に記録し、再起動しても二重送信しません。

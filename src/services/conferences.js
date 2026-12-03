@@ -477,5 +477,6 @@ module.exports = {
   deleteHiddenByTag,
   listMissingTags,
   listTags,
+  normalizeAreas,
   COLUMNS,
 };
