@@ -17,7 +17,7 @@
   "author": "u2key",
   "license": "MIT",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0",

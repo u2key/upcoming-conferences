@@ -266,6 +266,21 @@ describe('suggestions', () => {
     assert.equal((await request('GET', '/api/suggestions', { cookie: admin })).json.llmProvider, 'Google Gemini');
   });
 
+  it('says why the AI could not be reached', async () => {
+    const failing = (error) => ({ models: { generateContent: async () => { throw error; } } });
+    const read = async () => (await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'x' } })).json.error;
+    const network = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo'), { code: 'ENOTFOUND' }) });
+    llm.setClientForTests(failing(network));
+    assert.match(await read(), /接続できませんでした（ENOTFOUND）/);
+    llm.setClientForTests(failing(Object.assign(new Error('bad model'), { status: 404 })));
+    assert.match(await read(), /モデル/);
+    llm.setClientForTests(failing(Object.assign(new Error('{"error":{"code":400,"message":"Invalid JSON schema"}}'), { status: 400 })));
+    assert.match(await read(), /受け付けられませんでした（Invalid JSON schema）/);
+    llm.setClientForTests(failing(Object.assign(new Error('{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","details":[{"reason":"API_KEY_INVALID"}]}}'), { status: 400 })));
+    assert.match(await read(), /APIキーが無効/);
+    llm.setClientForTests(stub);
+  });
+
   it('moves the year in a URL forward', () => {
     assert.equal(watcher.nextEditionUrl('https://conf2025.org/2025/cfp', 2025), 'https://conf2026.org/2026/cfp');
     assert.equal(watcher.nextEditionUrl('https://www.icml25.org/', 2025), 'https://www.icml26.org/');

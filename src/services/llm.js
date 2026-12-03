@@ -125,14 +125,48 @@ function redactPersonalInfo(text) {
     .replace(/((?:tel|phone|fax|mobile|電話|携帯|ファックス|ＴＥＬ|ＦＡＸ)\s*(?:番号)?\s*[:：.]?\s*)[+＋(（]?[\d０-９][\d０-９\s()（）+.-]{6,}[\d０-９]/gi, '$1[電話番号]');
 }
 
+/** The Gemini SDK needs Node.js 22 or later. */
+const GEMINI_MIN_NODE = 22;
+
+function geminiClient() {
+  const major = Number(process.versions.node.split('.')[0]);
+  if (major < GEMINI_MIN_NODE) {
+    throw failure(`Gemini を使うには Node.js ${GEMINI_MIN_NODE} 以上が必要です（サーバーは ${process.version}）`, 503);
+  }
+  let GoogleGenAI;
+  try {
+    ({ GoogleGenAI } = require('@google/genai'));
+  } catch (err) {
+    console.error('[llm] cannot load @google/genai:', err.message);
+    throw failure('サーバーに Gemini 用のライブラリがありません。npm ci を実行して再起動してください', 503);
+  }
+  return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+}
+
+/** A network failure's own code (ENOTFOUND, ETIMEDOUT, ...), which says far more than "fetch failed". */
+function networkCode(err) {
+  for (let e = err, depth = 0; e && depth < 4; e = e.cause, depth += 1) {
+    if (typeof e.code === 'string') return e.code;
+  }
+  return null;
+}
+
+/** The message inside an API error, whose own message is often the whole JSON body. */
+function apiMessage(err) {
+  const text = String((err && err.message) || '');
+  try {
+    const body = JSON.parse(text.slice(text.indexOf('{')));
+    if (body && body.error && body.error.message) return String(body.error.message);
+  } catch {
+    // not JSON: use the text as it is
+  }
+  return text;
+}
+
 async function callGemini(stub, system, user) {
+  const client = stub || geminiClient();
   let response;
   try {
-    let client = stub;
-    if (!client) {
-      const { GoogleGenAI } = require('@google/genai');
-      client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-    }
     response = await client.models.generateContent({
       model: config.llm.geminiModel,
       contents: user,
@@ -145,11 +179,17 @@ async function callGemini(stub, system, user) {
     });
   } catch (err) {
     const status = err && typeof err.status === 'number' ? err.status : null;
-    if (status === 401 || status === 403) throw failure('AIの設定（APIキー）を確認してください', 503);
+    const code = networkCode(err);
+    const detail = apiMessage(err);
+    console.error('[llm] Gemini request failed:', status ?? '-', code ?? '-', detail);
+    if (status === 401 || status === 403 || /API_KEY_INVALID|API key not valid|API key expired/i.test(String(err && err.message))) {
+      throw failure('AIのAPIキーが無効です。.env の GEMINI_API_KEY を確認してください', 503);
+    }
+    if (status === 400) throw failure(`AIへのリクエストが受け付けられませんでした（${detail.slice(0, 200)}）`, 502);
     if (status === 429) throw failure('AIの利用上限に達しました。しばらくしてから試してください', 503);
     if (status === 404) throw failure(`AIのモデル（${config.llm.geminiModel}）が見つかりません。GEMINI_MODEL を確認してください`, 503);
     if (status) throw failure(`AIの呼び出しに失敗しました（${status}）`, 502);
-    throw failure('AIに接続できませんでした', 502);
+    throw failure(`AIに接続できませんでした（${code || (err && err.message) || '原因不明'}）`, 502);
   }
   if (response.promptFeedback && response.promptFeedback.blockReason) throw failure('AIがこの文章の読み取りを断りました', 422);
   const finish = response.candidates && response.candidates[0] && response.candidates[0].finishReason;
