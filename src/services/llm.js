@@ -218,7 +218,10 @@ async function callGemini(stub, system, user) {
       throw failure('AIのAPIキーが無効です。.env の GEMINI_API_KEY を確認してください', 503);
     }
     if (status === 400) throw failure(`AIへのリクエストが受け付けられませんでした（${detail.slice(0, 200)}）`, 502);
-    if (status === 429) throw failure('AIの利用上限に達しました。しばらくしてから試してください', 503);
+    if (status === 429) {
+      // Google's text says which limit (per minute or per day), which decides how long to wait
+      throw Object.assign(failure(`AIの利用上限に達しました（${detail.slice(0, 200)}）`, 503), { rateLimited: true });
+    }
     if (status === 404) {
       throw failure(`AIのモデル（${config.llm.geminiModel}）が ${config.llm.geminiApiVersion} にありません。GEMINI_MODEL と GEMINI_API_VERSION を確認してください`, 503);
     }
@@ -255,7 +258,9 @@ async function callClaude(stub, system, user) {
     if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
       throw failure('AIの設定（APIキー）を確認してください', 503);
     }
-    if (err instanceof Anthropic.RateLimitError) throw failure('AIが混み合っています。しばらくしてから試してください', 503);
+    if (err instanceof Anthropic.RateLimitError) {
+      throw Object.assign(failure('AIが混み合っています。しばらくしてから試してください', 503), { rateLimited: true });
+    }
     if (err instanceof Anthropic.APIConnectionError) throw failure('AIに接続できませんでした', 502);
     if (err instanceof Anthropic.APIError) throw failure(`AIの呼び出しに失敗しました（${err.status ?? 'エラー'}）`, 502);
     throw err;

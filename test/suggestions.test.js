@@ -378,6 +378,29 @@ describe('suggestions', () => {
     assert.equal((await pending()).filter((s) => s.conferenceId === conf.id).length, 1);
   });
 
+  it('stops calling the AI for the run once the quota is used up', async () => {
+    const limit = Object.assign(new Error('{"error":{"code":429,"message":"Quota exceeded for metric: requests per day"}}'), { status: 429 });
+    let tries = 0;
+    llm.setClientForTests({ models: { generateContent: async () => { tries += 1; throw limit; } } });
+    for (const n of [1, 2, 3]) {
+      pages.set(`/quota${n}/`, { body: `<p>Quota ${n}: deadline March ${n}, 2027</p>` });
+      await add({ name: `Quota ${n} 2027`, startDate: '2027-08-01', website: `${base}/quota${n}/` });
+    }
+    getDb().prepare('DELETE FROM page_checks').run();
+    const report = await watcher.runAll();
+    assert.equal(report.llmStopped, true);
+    assert.equal(tries, 1, 'one failed call, not one per page');
+    assert.match(report.errors.join('\n'), /requests per day/);
+    // Nothing remembered, so the pages are read on the next run
+    assert.equal(getDb().prepare('SELECT COUNT(*) AS c FROM page_checks').get().c, 0);
+
+    const shown = await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'x' } });
+    assert.equal(shown.status, 503);
+    assert.match(shown.json.error, /利用上限に達しました（Quota exceeded for metric: requests per day）/);
+    for (const n of [1, 2, 3]) pages.delete(`/quota${n}/`);
+    llm.setClientForTests(stub);
+  });
+
   it('runs once a day from the configured hour', async () => {
     getDb().prepare('DELETE FROM watch_runs').run();
     assert.equal(await watcher.runDailyIfDue(new Date('2027-03-01T18:00:00Z')), null); // 03:00 Tokyo

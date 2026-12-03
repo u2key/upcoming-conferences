@@ -87,7 +87,7 @@ async function probeNextEditions({ robotsCache, report, pause }) {
       location: null,
     };
     let evidence = `${candidate} が見つかりました`;
-    if (llm.isEnabled()) {
+    if (llm.isEnabled() && !report.llmStopped) {
       try {
         const [first] = await llm.extractConferences({
           document: page.text,
@@ -100,6 +100,7 @@ async function probeNextEditions({ robotsCache, report, pause }) {
         }
       } catch (err) {
         report.errors.push(`${candidate}: ${err.message}`);
+        if (err.rateLimited) report.llmStopped = true; // the URL is still suggested, without dates
       }
     }
     for (const key of Object.keys(fields)) if (fields[key] == null) delete fields[key];
@@ -136,6 +137,8 @@ async function checkPages({ robotsCache, report, pause }) {
     .filter((c) => isHttp(c.website) && !(c.endDate && c.endDate.slice(0, 10) < today))
     .slice(0, config.watch.maxPages);
   for (const conf of targets) {
+    // Out of quota: more calls only fail and use up what returns later; try again tomorrow
+    if (report.llmStopped) break;
     report.checked += 1;
     let page;
     try {
@@ -177,6 +180,7 @@ async function checkPages({ robotsCache, report, pause }) {
       ).run(conf.id, conf.website, hash);
     } catch (err) {
       report.errors.push(`${conf.website}: ${err.message}`);
+      if (err.rateLimited) report.llmStopped = true;
     }
   }
 }
@@ -185,7 +189,7 @@ async function checkPages({ robotsCache, report, pause }) {
 async function runAll() {
   if (running) return null;
   running = true;
-  const report = { probed: 0, checked: 0, read: 0, suggested: 0, errors: [] };
+  const report = { probed: 0, checked: 0, read: 0, suggested: 0, llmStopped: false, errors: [] };
   const robotsCache = new Map();
   const pause = () => sleep(config.watch.delayMs);
   try {
