@@ -137,6 +137,14 @@ function store({ kind, conferenceId = null, fields, source = '', evidence = '', 
  * or a new one. Proposals that change nothing, or would duplicate an existing
  * conference, are skipped.
  */
+/** The year an edition is held, from its dates or else a year in its name; null when neither tells. */
+function editionYear(conf) {
+  const fromDate = /^(\d{4})/.exec(conf.startDate || conf.endDate || '');
+  if (fromDate) return Number(fromDate[1]);
+  const fromName = /(?<!\d)(20\d{2})(?!\d)/.exec(conf.name || '');
+  return fromName ? Number(fromName[1]) : null;
+}
+
 function suggestFromProposal(proposal, { kind, source = '', userId = null, targetId = null }) {
   const { existingId, fields, evidence } = sanitize(proposal);
   const id = targetId ?? existingId;
@@ -148,8 +156,13 @@ function suggestFromProposal(proposal, { kind, source = '', userId = null, targe
   }
   if (targetId != null || !fields.name) return null;
   const all = conferences.list({ includeHidden: true });
+  // Many series keep one address and rewrite it every year: the same website is
+  // the same conference only when the years agree (or one can't be told)
+  const year = editionYear(fields);
   const duplicate = all.some(
-    (c) => c.name.toLowerCase() === fields.name.toLowerCase() || (fields.website && c.website === fields.website)
+    (c) =>
+      c.name.toLowerCase() === fields.name.toLowerCase() ||
+      (fields.website && c.website === fields.website && (year == null || editionYear(c) == null || editionYear(c) === year))
   );
   if (duplicate) return null;
   // Areas belong to the tag; a new edition of a known series takes them from there
@@ -353,6 +366,7 @@ async function suggestTagging({ userId = null, purpose = 'read', fromWatcher = f
 }
 
 module.exports = {
+  editionYear,
   changes,
   changed,
   KINDS,

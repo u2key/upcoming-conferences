@@ -22,12 +22,7 @@ const MAX_PAGE_CHARS = 60000;
 let running = false;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const yearOf = (conf) => {
-  const fromDate = /^(\d{4})/.exec(conf.startDate || conf.endDate || '');
-  if (fromDate) return Number(fromDate[1]);
-  const fromName = /(?<!\d)(20\d{2})(?!\d)/.exec(conf.name || '');
-  return fromName ? Number(fromName[1]) : null;
-};
+const yearOf = (conf) => suggestions.editionYear(conf);
 
 /**
  * The URL of the next edition, or null when the URL holds no year to move.
@@ -118,7 +113,17 @@ async function probeNextEditions({ robotsCache, report, pause }) {
     const conf = conferences.toPublic(latest);
     const year = yearOf(conf);
     const candidate = isHttp(conf.website) ? nextEditionUrl(conf.website, year) : null;
-    if (!candidate) continue;
+    if (!candidate) {
+      // No year in the address: the site may be rewritten in place for the next edition
+      if (isHttp(conf.website) && year) {
+        try {
+          await checkRewrittenSite({ conf, latestId: latest.id, tag, year, robotsCache, report, pause });
+        } catch (err) {
+          report.errors.push(`${conf.website}: ${err.message}`);
+        }
+      }
+      continue;
+    }
     if (all.some((c) => c.website === candidate)) continue;
     if (db.prepare('SELECT 1 FROM suggestions WHERE source = ?').get(candidate)) continue;
 
@@ -163,7 +168,9 @@ async function suggestNextEdition({ conf, tag, year, url, text, evidence, name =
       });
       if (first) {
         const read = suggestions.sanitize(first).fields;
-        Object.assign(fields, read, { tag, website: url, type: read.type || conf.type });
+        // A name without the year (as a site's title often is) would not tell the editions apart
+        const named = read.name && read.name.includes(String(year)) ? read.name : fields.name;
+        Object.assign(fields, read, { name: named, tag, website: url, type: read.type || conf.type });
         if (first.evidence) evidence = `${evidence}。${first.evidence}`.slice(0, 300);
       }
     } catch (err) {
@@ -191,6 +198,56 @@ async function suggestNextEdition({ conf, tag, year, url, text, evidence, name =
     },
     { kind: 'next_url', source: url }
   );
+}
+
+const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Whether a page presents the given edition: the series' tag or an acronym of
+ * its name right next to the year ("RAW 2027", "RAW'27", "RAW2027"), as the
+ * heading of a rewritten site does. Stricter than namesEdition, since a past
+ * edition's page can mention the next year in passing.
+ */
+function presentsEdition(text, conf, tag, year) {
+  const names = [tag, ...(withoutYears(conf.name).match(/\b[A-Z][A-Za-z]*[A-Z][A-Za-z-]*\b/g) || []), withoutYears(conf.name)]
+    .map((n) => String(n || '').trim())
+    .filter((n) => n.length >= 3);
+  const yy = String(year).slice(2);
+  return names.some((n) =>
+    new RegExp(`${escapeRegExp(n).replace(/\s+/g, '\\s+')}\\s*(?:${year}|['’]${yy})(?!\\d)`, 'i').test(text) ||
+    new RegExp(`(?<!\\d)${year}\\s*(?:年度?)?\\s*${escapeRegExp(n).replace(/\s+/g, '\\s+')}`, 'i').test(text)
+  );
+}
+
+/**
+ * For a series whose address holds no year: read the last edition's site
+ * again, and when it now presents the next edition (or the one after, for a
+ * series held every other year), suggest that edition at the same address.
+ * The AI is asked only when the site changed since it was last looked at.
+ */
+async function checkRewrittenSite({ conf, latestId, tag, year, robotsCache, report, pause }) {
+  const db = getDb();
+  report.reread += 1;
+  const page = await readSite(conf.website, { robotsCache, pause });
+  await pause();
+  if (!page.text) return;
+  const hash = crypto.createHash('sha256').update(page.text).digest('hex');
+  const last = db.prepare('SELECT url, content_hash FROM page_checks WHERE conference_id = ?').get(latestId);
+  if (last && last.url === conf.website && last.content_hash === hash) return; // nothing new since last time
+  const remember = () =>
+    db.prepare(
+      `INSERT INTO page_checks (conference_id, url, content_hash, checked_at) VALUES (?, ?, ?, datetime('now'))
+       ON CONFLICT(conference_id) DO UPDATE SET url = excluded.url, content_hash = excluded.content_hash, checked_at = excluded.checked_at`
+    ).run(latestId, conf.website, hash);
+  const nextYear = [year + 1, year + 2].find((y) => presentsEdition(page.text, conf, tag, y));
+  if (!nextYear) return remember(); // still the last edition's page
+  const url = page.urls[0];
+  const before = report.llmStopped;
+  if (await suggestNextEdition({ conf, tag, year: nextYear, url, text: page.text, evidence: `${url} の内容が ${nextYear} 年版に変わりました`, report })) {
+    report.suggested += 1;
+  }
+  // Remember the page once it was read for the new edition, so a quota failure is retried next day
+  if (!report.llmStopped || before) remember();
 }
 
 const SEARCH_AGAIN_DAYS = 14;
@@ -385,6 +442,7 @@ async function runAll({ probe = true, pages = true, manual = false } = {}) {
   suggestions.changed('watch-started');
   const report = {
     probed: 0,
+    reread: 0,
     searched: 0,
     found: 0,
     unconfirmed: 0,
@@ -503,4 +561,4 @@ function startWatcher() {
   setInterval(check, 30 * 60 * 1000).unref();
 }
 
-module.exports = { nextEditionUrl, cfpLinks, namesEdition, runAll, runNow, runIfDue, isRunning, lastRun, lastDailyRun, startWatcher };
+module.exports = { nextEditionUrl, cfpLinks, namesEdition, presentsEdition, runAll, runNow, runIfDue, isRunning, lastRun, lastDailyRun, startWatcher };

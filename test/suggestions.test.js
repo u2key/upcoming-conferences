@@ -1000,6 +1000,77 @@ describe('suggestions', () => {
     }
   });
 
+  it('notices a site rewritten in place for the next edition', async () => {
+    const markAsked = getDb().prepare(`INSERT OR REPLACE INTO tagging_asked (key) VALUES (?)`);
+    pages.set('/inplace/', { body: '<h1>Inplace Workshop (INPW 2026)</h1><p>May 2026. Next year: see you in 2027!</p>' });
+    await add({ name: 'INPW 2026', tag: 'inpw', startDate: '2026-05-10', endDate: '2026-05-11', website: `${base}/inplace/` });
+    let reads = 0;
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (req.config.tools || /organise the conference list/.test(req.config.systemInstruction)) {
+            return { candidates: [{ finishReason: 'STOP' }], text: '{"found":false,"series_areas":[],"conference_tags":[]}' };
+          }
+          if (!/INPW/.test(req.contents)) return { candidates: [{ finishReason: 'STOP' }], text: '{"conferences":[]}' };
+          reads += 1;
+          return {
+            candidates: [{ finishReason: 'STOP' }],
+            text: JSON.stringify({ conferences: [proposal({ name: 'INPW 2027', start_date: '2027-06-01', manuscript_deadline: '2027-02-01', website: `${base}/inplace/`, evidence: 'June 1, 2027' })] }),
+          };
+        },
+      },
+    });
+    require('../src/config').watch.maxAiCalls = 50;
+    try {
+      for (const { tag } of require('../src/services/conferences').listMissingTags()) markAsked.run(`search:${tag}`);
+      const ofInpw = async () => (await pending()).filter((s) => s.kind === 'next_url' && s.fields.tag === 'inpw');
+      // Still last year's page (it mentions 2027 only in passing): nothing
+      let report = await watcher.runAll({ pages: false });
+      assert.ok(report.reread >= 1);
+      assert.equal(reads, 0);
+      assert.equal((await ofInpw()).length, 0);
+
+      // Rewritten for 2027 at the same address
+      pages.set('/inplace/', { body: '<h1>Inplace Workshop (INPW 2027)</h1><p>June 1, 2027. Submission: February 1, 2027</p>' });
+      report = await watcher.runAll({ pages: false });
+      const found = await ofInpw();
+      assert.equal(found.length, 1, JSON.stringify(report));
+      assert.equal(found[0].fields.name, 'INPW 2027');
+      assert.equal(found[0].fields.website, `${base}/inplace/`);
+      assert.equal(found[0].fields.manuscriptDeadline, '2027-02-01');
+      assert.match(found[0].evidence, /2027 年版に変わりました/);
+
+      // Unchanged since: the AI is not asked again
+      await watcher.runAll({ pages: false });
+      assert.equal(reads, 1);
+    } finally {
+      require('../src/config').watch.maxAiCalls = 3;
+      pages.delete('/inplace/');
+      llm.setClientForTests(stub);
+    }
+  });
+
+  it('suggests a new edition from text even when it keeps the last one\'s address', async () => {
+    await add({ name: 'SameAddr 2026', tag: 'sameaddr', startDate: '2026-03-01', website: 'https://sameaddr.example.org/' });
+    reply = () => ({
+      conferences: [
+        proposal({ name: 'SameAddr 2027', start_date: '2027-03-01', website: 'https://sameaddr.example.org/', tag: 'sameaddr', type: 'international' }),
+        proposal({ name: 'SameAddr 2026 (again)', start_date: '2026-03-01', website: 'https://sameaddr.example.org/' }), // the same edition
+      ],
+    });
+    const done = await readText({ cookie: admin, body: { text: 'SameAddr 2027 will be held on March 1, 2027' } });
+    assert.equal(done.status, 200, JSON.stringify(done.json));
+    assert.deepEqual(done.json.created.map((s) => s.fields.name), ['SameAddr 2027']);
+  });
+
+  it('tells a page presenting an edition from one mentioning its year', () => {
+    const conf = { name: 'RAW 2026' };
+    assert.ok(watcher.presentsEdition('34th Reconfigurable Architectures Workshop (RAW 2027)', conf, 'RAW', 2027));
+    assert.ok(watcher.presentsEdition("Welcome to RAW'27", conf, 'RAW', 2027));
+    assert.ok(watcher.presentsEdition('2027年度 電子情報通信学会 総合大会', { name: '電子情報通信学会 総合大会 2026' }, '', 2027));
+    assert.ok(!watcher.presentsEdition('RAW 2026, May. Call for papers for 2027 opens soon', conf, 'RAW', 2027));
+  });
+
   it('tells a page of this edition from others', () => {
     const conf = { name: 'IEEE AICAS 2026' };
     assert.ok(watcher.namesEdition('Welcome to AICAS 2027 in Tokyo', conf, 'aicas', 2027));
