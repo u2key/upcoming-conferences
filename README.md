@@ -19,7 +19,7 @@
 - サーバ側で SameSite=None; Secure 指定のクロスサイト cookie を有効化可能（iframe 埋め込み対応）
 - 生データ出力 API: `/api/conferences/export`（JSON/NDJSON, CORS 対応）
 - カレンダー配信: `/api/conferences/calendar.ics`（iCalendar。Google カレンダーなどで購読可能）
-- Socket.io によるリアルタイム更新、SQLite3 による永続化、操作ログ（90日）
+- Socket.io によるリアルタイム更新（ログイン中のページには、更新の提案の追加・反映・却下とサイト確認の開始・終了も届き、件数と一覧が再読み込みなしで変わる）、SQLite3 による永続化、操作ログ（90日）
 
 ---
 

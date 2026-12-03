@@ -134,6 +134,56 @@ async function readText(options) {
   }
 }
 
+/**
+ * A minimal Socket.io client over HTTP long-polling (Engine.IO v4), enough
+ * to see which events a page with this cookie receives.
+ */
+function rawHttp(method, urlPath, { body, cookie } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: server.address().port,
+        path: urlPath,
+        method,
+        headers: { ...(cookie ? { Cookie: cookie } : {}), ...(body != null ? { 'Content-Type': 'text/plain;charset=UTF-8' } : {}) },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      }
+    );
+    req.on('error', reject);
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+async function socketClient(cookie) {
+  const base = '/socket.io/?EIO=4&transport=polling';
+  const open = await rawHttp('GET', base, { cookie });
+  const { sid } = JSON.parse(open.slice(1));
+  const url = `${base}&sid=${sid}`;
+  await rawHttp('POST', url, { body: '40', cookie });
+  const events = [];
+  /** Poll until an event satisfies the test; returns every event received so far. */
+  const until = async (test) => {
+    for (;;) {
+      const found = events.find(test);
+      if (found) return events;
+      const body = await rawHttp('GET', url, { cookie });
+      for (const packet of body.split('\x1e')) {
+        if (packet === '2') await rawHttp('POST', url, { body: '3', cookie });
+        if (packet.startsWith('42')) {
+          const [name, data] = JSON.parse(packet.slice(2));
+          events.push({ name, data });
+        }
+      }
+    }
+  };
+  return { events, until, close: () => rawHttp('POST', url, { body: '1', cookie }).catch(() => {}) };
+}
+
 describe('suggestions', () => {
   let admin;
   let base;
@@ -917,6 +967,36 @@ describe('suggestions', () => {
     } finally {
       require('../src/config').watch.maxAiCalls = 3;
       llm.setClientForTests(stub);
+    }
+  });
+
+  it('tells signed-in pages, and only them, that suggestions changed', async () => {
+    const page = await socketClient(admin);
+    const visitor = await socketClient(null);
+    await page.until((e) => e.name === 'conferences:update');
+    await visitor.until((e) => e.name === 'conferences:update');
+    page.events.length = 0;
+    visitor.events.length = 0;
+    try {
+      reply = () => ({ conferences: [proposal({ name: 'Socket Symposium 2027', type: 'domestic', start_date: '2027-11-01' })] });
+      const done = await readText({ cookie: admin, body: { text: 'Socket Symposium 2027, November 1' } });
+      assert.equal(done.json.created.length, 1);
+      // (an earlier test's site check may still announce its end first)
+      const isCreated = (e) => e.name === 'suggestions:changed' && e.data.reasons.includes('created');
+      const event = (await page.until(isCreated)).find(isCreated);
+      assert.ok(!JSON.stringify(event.data).includes('Socket Symposium'), 'no content, only that something changed');
+
+      // Dismissing is sent too
+      await request('POST', `/api/suggestions/${done.json.created[0].id}/dismiss`, { cookie: admin });
+      await page.until((e) => e.name === 'suggestions:changed' && e.data.reasons.includes('dismissed'));
+
+      // A visitor gets the public conference updates, never the suggestion events
+      await add({ name: 'After Socket 2027', startDate: '2027-12-01' });
+      const seen = await visitor.until((e) => e.name === 'conferences:update');
+      assert.ok(!seen.some((e) => e.name === 'suggestions:changed'));
+    } finally {
+      await page.close();
+      await visitor.close();
     }
   });
 

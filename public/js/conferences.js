@@ -438,7 +438,15 @@ function connectSocket() {
     return null;
   }
   const socket = io({ path: '/socket.io' });
-  socket.on('connect', () => setLiveStatus(true));
+  socket.on('connect', () => {
+    setLiveStatus(true);
+    // Catch up on anything missed while disconnected
+    if (currentUser) loadSuggestions();
+  });
+  // Sent to signed-in pages only, with no content: fetch the list through the API
+  socket.on('suggestions:changed', () => {
+    if (currentUser) loadSuggestions();
+  });
   socket.on('disconnect', () => setLiveStatus(false));
   socket.on('conferences:update', (payload) => {
     if (payload && Array.isArray(payload.conferences)) {

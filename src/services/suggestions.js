@@ -1,5 +1,7 @@
 'use strict';
 
+const { EventEmitter } = require('events');
+
 /**
  * Suggested changes to conferences, from pasted text or from watching websites.
  * Nothing here changes a conference until a person applies the suggestion,
@@ -104,6 +106,14 @@ function fingerprintOf(kind, conferenceId, payload) {
  * Store a suggestion unless the same one is already waiting or was turned down.
  * @returns {object|null} the stored suggestion, or null when it was a duplicate
  */
+/**
+ * Tells listeners (the socket server) that suggestions or the site check
+ * changed. Carries a reason only, never content: signed-in pages fetch the rest.
+ */
+const changes = new EventEmitter();
+changes.setMaxListeners(0);
+const changed = (reason) => changes.emit('change', reason);
+
 function store({ kind, conferenceId = null, fields, source = '', evidence = '', userId = null, againAfterDismissal = false }) {
   if (!KINDS.includes(kind)) throw new Error(`unknown suggestion kind: ${kind}`);
   const payload = { fields };
@@ -118,6 +128,7 @@ function store({ kind, conferenceId = null, fields, source = '', evidence = '', 
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
     .run(kind, conferenceId, JSON.stringify(payload), source, evidence, fingerprint, userId);
+  changed('created');
   return getById(result.lastInsertRowid);
 }
 
@@ -227,6 +238,7 @@ function resolve(id, status, userId) {
   getDb()
     .prepare(`UPDATE suggestions SET status = ?, resolved_by = ?, resolved_at = datetime('now') WHERE id = ?`)
     .run(status, userId, id);
+  changed(status);
   return getById(id);
 }
 
@@ -341,6 +353,8 @@ async function suggestTagging({ userId = null, purpose = 'read', fromWatcher = f
 }
 
 module.exports = {
+  changes,
+  changed,
   KINDS,
   MAX_TEXT_LENGTH,
   readableText,

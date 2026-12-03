@@ -382,6 +382,7 @@ async function suggestTags(report, manual = false) {
 async function runAll({ probe = true, pages = true, manual = false } = {}) {
   if (running) return null;
   running = true;
+  suggestions.changed('watch-started');
   const report = {
     probed: 0,
     searched: 0,
@@ -406,6 +407,7 @@ async function runAll({ probe = true, pages = true, manual = false } = {}) {
     if (probe) await suggestTags(report, manual);
   } finally {
     running = false;
+    suggestions.changed('watch-finished');
   }
   return report;
 }

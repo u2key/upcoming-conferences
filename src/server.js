@@ -26,11 +26,6 @@ ensureAdmin();
 
 const app = express();
 const server = http.createServer(app);
-const { broadcastConferences } = attachSocket(server);
-
-conferenceRoutes.setBroadcast(broadcastConferences);
-adminRoutes.setBroadcast(broadcastConferences);
-suggestionRoutes.setBroadcast(broadcastConferences);
 
 const sessionStore = new SqliteSessionStore();
 // Periodically clean expired sessions
@@ -40,21 +35,25 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
-app.use(
-  session({
-    store: sessionStore,
-    secret: config.sessionSecret,
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      httpOnly: true,
-      // Allow configuring cross-site cookies via env. When enabled, SameSite=None and Secure are required.
-      sameSite: config.crossSiteCookies ? 'none' : 'lax',
-      secure: config.crossSiteCookies ? true : config.nodeEnv === 'production',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    },
-  })
-);
+const sessionMiddleware = session({
+  store: sessionStore,
+  secret: config.sessionSecret,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    // Allow configuring cross-site cookies via env. When enabled, SameSite=None and Secure are required.
+    sameSite: config.crossSiteCookies ? 'none' : 'lax',
+    secure: config.crossSiteCookies ? true : config.nodeEnv === 'production',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  },
+});
+app.use(sessionMiddleware);
+// Socket.io shares the login session, to send suggestion events to signed-in pages only
+const { broadcastConferences } = attachSocket(server, { sessionMiddleware, loadUser });
+conferenceRoutes.setBroadcast(broadcastConferences);
+adminRoutes.setBroadcast(broadcastConferences);
+suggestionRoutes.setBroadcast(broadcastConferences);
 
 // Optionally append Partitioned attribute to Set-Cookie headers for CHIPS support.
 if (config.cookiePartitioned) {
