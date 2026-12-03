@@ -16,7 +16,7 @@ const config = require('../config');
 const conferences = require('./conferences');
 const suggestions = require('./suggestions');
 const llm = require('./llm');
-const { fetchText, htmlToText, isAllowedByRobots } = require('./safeFetch');
+const { fetchText, htmlToText, extractLinks, isAllowedByRobots } = require('./safeFetch');
 
 const MAX_PAGE_CHARS = 60000;
 let running = false;
@@ -49,7 +49,63 @@ async function readPage(url, robotsCache) {
   if (!(await isAllowedByRobots(url, { cache: robotsCache }))) return { skipped: 'robots' };
   const res = await fetchText(url);
   if (res.status < 200 || res.status >= 300) return { status: res.status };
-  return { status: res.status, url: res.url, text: htmlToText(res.text).slice(0, MAX_PAGE_CHARS) };
+  return { status: res.status, url: res.url, html: res.text, text: htmlToText(res.text).slice(0, MAX_PAGE_CHARS) };
+}
+
+const CFP_LINKS_TO_FOLLOW = 2;
+const STRONG_CFP = /call\s*for\s*(papers|paper|contributions|submissions)|\bcfp\b|important\s*dates|deadlines?|論文募集|発表募集|講演募集|重要(な)?日程|重要な日付|締切|締め切り/i;
+const WEAK_CFP = /submission|submit|authors?|papers?|募集|投稿|日程/i;
+const NOT_A_PAGE = /\.(pdf|docx?|pptx?|xlsx?|zip|ics|png|jpe?g|gif|svg)(\?|$)/i;
+
+/** The site a page belongs to, for staying on it: "www.conf.org" and "conf.org" are the same. */
+const siteOf = (url) => new URL(url).hostname.replace(/^www\./, '');
+const sameSite = (a, b) => {
+  const x = siteOf(a);
+  const y = siteOf(b);
+  return x === y || x.endsWith(`.${y}`) || y.endsWith(`.${x}`);
+};
+
+/**
+ * Links from a conference's page to its call for papers or important dates,
+ * best first: on the same site, not the page itself, not files.
+ */
+function cfpLinks(html, pageUrl) {
+  const seen = new Set([pageUrl]);
+  const scored = [];
+  for (const { url, text } of extractLinks(html, pageUrl)) {
+    if (seen.has(url) || NOT_A_PAGE.test(url) || !sameSite(url, pageUrl)) continue;
+    seen.add(url);
+    const path = decodeURIComponent(new URL(url).pathname);
+    const score =
+      (STRONG_CFP.test(text) ? 6 : WEAK_CFP.test(text) ? 2 : 0) + (STRONG_CFP.test(path) ? 3 : WEAK_CFP.test(path) ? 1 : 0);
+    if (score > 0) scored.push({ url, score });
+  }
+  return scored.sort((a, b) => b.score - a.score).map((s) => s.url);
+}
+
+/**
+ * A conference's page together with the CFP pages it links to, as one text
+ * with each page headed by its URL. Deadlines often sit on a separate page.
+ */
+async function readSite(url, { robotsCache, pause }) {
+  const main = await readPage(url, robotsCache);
+  if (!main.text) return main;
+  const pages = [{ url: main.url, text: main.text }];
+  for (const link of cfpLinks(main.html, main.url).slice(0, CFP_LINKS_TO_FOLLOW)) {
+    await pause();
+    try {
+      const sub = await readPage(link, robotsCache);
+      if (sub.text) pages.push({ url: sub.url, text: sub.text });
+    } catch {
+      // a linked page that can't be read just isn't included
+    }
+  }
+  const perPage = Math.floor(MAX_PAGE_CHARS / pages.length);
+  return {
+    status: main.status,
+    urls: pages.map((p) => p.url),
+    text: pages.map((p) => `=== ${p.url} ===\n${p.text.slice(0, perPage)}`).join('\n\n'),
+  };
 }
 
 const isHttp = (url) => /^https?:\/\//i.test(url || '');
@@ -146,7 +202,7 @@ async function checkPages({ robotsCache, report, pause }) {
     report.checked += 1;
     let page;
     try {
-      page = await readPage(conf.website, robotsCache);
+      page = await readSite(conf.website, { robotsCache, pause });
     } catch (err) {
       report.errors.push(`${conf.website}: ${err.message}`);
       await pause();
@@ -154,6 +210,7 @@ async function checkPages({ robotsCache, report, pause }) {
     }
     await pause();
     if (!page.text) continue;
+    report.pagesFollowed += page.urls.length - 1;
 
     const hash = crypto.createHash('sha256').update(page.text).digest('hex');
     const last = db.prepare('SELECT url, content_hash FROM page_checks WHERE conference_id = ?').get(conf.id);
@@ -206,15 +263,15 @@ async function useAiCall(report) {
 }
 
 /** One full pass. Concurrent calls return null instead of running twice. */
-async function runAll() {
+async function runAll({ probe = true, pages = true } = {}) {
   if (running) return null;
   running = true;
-  const report = { probed: 0, checked: 0, read: 0, suggested: 0, aiCalls: 0, deferred: 0, llmStopped: false, errors: [] };
+  const report = { probed: 0, checked: 0, pagesFollowed: 0, read: 0, suggested: 0, aiCalls: 0, deferred: 0, llmStopped: false, errors: [] };
   const robotsCache = new Map();
   const pause = () => sleep(config.watch.delayMs);
   try {
-    await probeNextEditions({ robotsCache, report, pause });
-    await checkPages({ robotsCache, report, pause });
+    if (probe) await probeNextEditions({ robotsCache, report, pause });
+    if (pages) await checkPages({ robotsCache, report, pause });
   } finally {
     running = false;
   }
@@ -236,27 +293,42 @@ function localDayAndHour(now) {
   return { day: `${get('year')}-${get('month')}-${get('day')}`, hour: Number(get('hour')) };
 }
 
-/** Run once a day from the configured hour; the day is claimed first so restarts don't repeat it. */
-async function runDailyIfDue(now = new Date()) {
+/**
+ * Run what is due: the conference pages once in every WATCH_INTERVAL_HOURS
+ * slot of the day, and the next-edition URLs once a day from WATCH_HOUR.
+ * Each run is claimed in watch_runs first, so restarts and extra instances
+ * don't repeat it.
+ */
+async function runIfDue(now = new Date()) {
+  if (running) return null;
   const { day, hour } = localDayAndHour(now);
-  if (hour < config.watch.hour || running) return null;
   const db = getDb();
-  if (!db.prepare(`INSERT OR IGNORE INTO watch_runs (day) VALUES (?)`).run(day).changes) return null;
-  const report = await runAll();
-  db.prepare(`UPDATE watch_runs SET finished_at = datetime('now'), summary = ? WHERE day = ?`).run(JSON.stringify(report), day);
+  const claim = (key) => db.prepare(`INSERT OR IGNORE INTO watch_runs (day) VALUES (?)`).run(key).changes > 0;
+  const slot = Math.floor(hour / config.watch.intervalHours) * config.watch.intervalHours;
+  const pagesKey = `pages ${day} ${String(slot).padStart(2, '0')}:00`;
+  const probeKey = `probe ${day}`;
+  const pages = claim(pagesKey);
+  const probe = hour >= config.watch.hour && claim(probeKey);
+  if (!pages && !probe) return null;
+  const report = await runAll({ probe, pages });
+  const summary = JSON.stringify(report);
+  for (const [key, ran] of [[pagesKey, pages], [probeKey, probe]]) {
+    if (ran) db.prepare(`UPDATE watch_runs SET finished_at = datetime('now'), summary = ? WHERE day = ?`).run(summary, key);
+  }
   return report;
 }
 
+/** The latest page check, for showing when the sites were last looked at. */
 function lastRun() {
-  const row = getDb().prepare('SELECT * FROM watch_runs ORDER BY day DESC LIMIT 1').get();
-  return row ? { day: row.day, finishedAt: row.finished_at, summary: row.summary ? JSON.parse(row.summary) : null } : null;
+  const row = getDb().prepare(`SELECT * FROM watch_runs WHERE day LIKE 'pages %' ORDER BY day DESC LIMIT 1`).get();
+  return row ? { day: row.day.replace(/^pages /, ''), finishedAt: row.finished_at, summary: row.summary ? JSON.parse(row.summary) : null } : null;
 }
 
 function startWatcher() {
   if (!config.watch.enabled) return;
-  const check = () => runDailyIfDue().catch((err) => console.error('[watcher] run failed:', err.message));
+  const check = () => runIfDue().catch((err) => console.error('[watcher] run failed:', err.message));
   check();
   setInterval(check, 30 * 60 * 1000).unref();
 }
 
-module.exports = { nextEditionUrl, runAll, runDailyIfDue, isRunning, lastRun, startWatcher };
+module.exports = { nextEditionUrl, cfpLinks, runAll, runIfDue, isRunning, lastRun, startWatcher };

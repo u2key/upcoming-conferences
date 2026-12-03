@@ -353,7 +353,7 @@ async function extractConferences({ document, known = [], target = null, purpose
     `Today's date: ${today}`,
     `Known conferences (JSON): ${JSON.stringify(known)}`,
     target
-      ? `The document is the web page of this record. Report that edition only, with existing_id ${target.id} (JSON): ${JSON.stringify(target)}`
+      ? `The document holds the website of this record: its page and the call-for-papers or dates pages it links to, each headed by its URL. Report that edition only, with existing_id ${target.id} (JSON): ${JSON.stringify(target)}`
       : '',
   ]
     .filter(Boolean)

@@ -199,6 +199,24 @@ function htmlToText(html) {
     .join('\n');
 }
 
+/** Links in an HTML page as absolute http(s) URLs with their text, fragment dropped. */
+function extractLinks(html, baseUrl) {
+  const links = [];
+  const pattern = /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a\s*>/gi;
+  for (let m; (m = pattern.exec(String(html))); ) {
+    let url;
+    try {
+      url = new URL((m[1] ?? m[2] ?? m[3] ?? '').trim(), baseUrl);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+    url.hash = '';
+    links.push({ url: url.href, text: htmlToText(m[4]).replace(/\s+/g, ' ').trim() });
+  }
+  return links;
+}
+
 /* ---------- robots.txt (RFC 9309) ---------- */
 
 /** Rules for this crawler from a robots.txt body: its own group if named, else "*". */
@@ -275,6 +293,7 @@ module.exports = {
   isBlockedAddress,
   fetchText,
   htmlToText,
+  extractLinks,
   parseRobots,
   robotsAllows,
   isAllowedByRobots,

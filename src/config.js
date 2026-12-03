@@ -49,7 +49,10 @@ module.exports = {
   /** Daily check of conference websites for next editions and changes. */
   watch: {
     enabled: process.env.WATCH_ENABLED !== 'false',
+    // next-edition URLs: once a day from this hour
     hour: parseInt(process.env.WATCH_HOUR || '4', 10),
+    // conference pages (and the CFP pages they link to): every this many hours
+    intervalHours: Math.min(24, Math.max(1, parseInt(process.env.WATCH_INTERVAL_HOURS || '6', 10))),
     maxPages: parseInt(process.env.WATCH_MAX_PAGES || '200', 10),
     delayMs: parseInt(process.env.WATCH_DELAY_MS || '2000', 10),
     // AI calls the daily check may make, and the wait between them. Sized for the

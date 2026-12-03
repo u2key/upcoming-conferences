@@ -562,11 +562,81 @@ describe('suggestions', () => {
     llm.setClientForTests(stub);
   });
 
-  it('runs once a day from the configured hour', async () => {
+  it('checks pages every six hours, and next-edition URLs once a day', async () => {
     getDb().prepare('DELETE FROM watch_runs').run();
-    assert.equal(await watcher.runDailyIfDue(new Date('2027-03-01T18:00:00Z')), null); // 03:00 Tokyo
-    assert.ok(await watcher.runDailyIfDue(new Date('2027-03-01T19:30:00Z'))); // 04:30 Tokyo
-    assert.equal(await watcher.runDailyIfDue(new Date('2027-03-02T05:00:00Z')), null); // same day in Tokyo
+    const at = (iso) => watcher.runIfDue(new Date(iso));
+    const keys = () => getDb().prepare('SELECT day FROM watch_runs ORDER BY day').all().map((r) => r.day);
+    assert.ok(await at('2027-03-01T16:00:00Z')); // 01:00 Tokyo: pages only, before WATCH_HOUR
+    assert.deepEqual(keys(), ['pages 2027-03-02 00:00']);
+    assert.equal(await at('2027-03-01T18:30:00Z'), null, 'same six-hour slot');
+    assert.ok(await at('2027-03-01T19:30:00Z')); // 04:30: the day's URL check
+    assert.equal(await at('2027-03-01T20:30:00Z'), null);
+    assert.ok(await at('2027-03-01T21:10:00Z')); // 06:10: next slot
+    assert.ok(await at('2027-03-02T09:00:00Z')); // 18:00
+    assert.deepEqual(keys(), ['pages 2027-03-02 00:00', 'pages 2027-03-02 06:00', 'pages 2027-03-02 18:00', 'probe 2027-03-02']);
+    assert.equal(watcher.lastRun().day, '2027-03-02 18:00');
+  });
+
+  it('follows a conference page to its call for papers on the same site', async () => {
+    getDb().prepare('DELETE FROM page_checks').run();
+    for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {
+      if (c.website) await request('PUT', `/api/conferences/${c.id}`, { cookie: admin, body: { website: '' } });
+    }
+    const other = `http://localhost:${site.address().port}`; // another host name for the same test server
+    pages.set('/robots.txt', { type: 'text/plain', body: 'User-agent: *\nDisallow: /private' });
+    pages.set('/conf/', { body: `<html><body><h1>Follow Conf 2027</h1>
+      <a href="/conf/">Home</a> <a href="cfp.html#top">Call for Papers</a> <a href="/conf/venue.html">Venue</a>
+      <a href="/private/dates.html">Important Dates</a> <a href="/conf/cfp.pdf">CFP (PDF)</a>
+      <a href="${other}/elsewhere/cfp.html">CFP of another conference</a> <a href="mailto:x@y.z">Contact</a></body></html>` });
+    pages.set('/conf/cfp.html', { body: '<p>Paper submission deadline: May 20, 2027</p>' });
+    pages.set('/conf/venue.html', { body: '<p>Venue page</p>' });
+    pages.set('/private/dates.html', { body: '<p>Private dates</p>' });
+    pages.set('/elsewhere/cfp.html', { body: '<p>Other conference deadline: January 1, 2027</p>' });
+
+    const links = watcher.cfpLinks(pages.get('/conf/').body, `${base}/conf/`);
+    assert.deepEqual(links, [`${base}/conf/cfp.html`, `${base}/private/dates.html`], 'CFP pages only, same site, no files');
+
+    const conf = await add({ name: 'Follow Conf 2027', startDate: '2027-09-01', manuscriptDeadline: '2027-05-01', website: `${base}/conf/` });
+    const seen = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          seen.push(req.contents);
+          const found = /deadline: May 20, 2027/.test(req.contents);
+          return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify({ conferences: found ? [proposal({ existing_id: conf.id, name: 'Follow Conf 2027', manuscript_deadline: '2027-05-20' })] : [] }) };
+        },
+      },
+    });
+    const report = await watcher.runAll({ probe: false });
+    assert.equal(report.pagesFollowed, 1, 'the disallowed page is not fetched');
+    const doc = seen.find((c) => c.includes('Follow Conf 2027'));
+    assert.ok(doc.includes(`=== ${base}/conf/cfp.html ===`) && doc.includes('May 20, 2027'), 'the CFP page was read');
+    assert.ok(!doc.includes('Private dates') && !doc.includes('Other conference') && !doc.includes('Venue page'));
+    const update = (await pending()).find((s) => s.conferenceId === conf.id);
+    assert.deepEqual(update.fields, { manuscriptDeadline: '2027-05-20' });
+
+    // A change on the CFP page alone is noticed; no change costs no AI call
+    seen.length = 0;
+    await watcher.runAll({ probe: false });
+    assert.equal(seen.filter((c) => c.includes('Follow Conf 2027')).length, 0);
+    pages.set('/conf/cfp.html', { body: '<p>Paper submission deadline: May 27, 2027</p>' });
+    await watcher.runAll({ probe: false });
+    assert.equal(seen.filter((c) => c.includes('Follow Conf 2027')).length, 1);
+    for (const path of ['/conf/', '/conf/cfp.html', '/conf/venue.html', '/private/dates.html', '/elsewhere/cfp.html']) pages.delete(path);
+    pages.set('/robots.txt', { type: 'text/plain', body: 'User-agent: *\nDisallow: /private' });
+    llm.setClientForTests(stub);
+  });
+
+  it('collects links from HTML', () => {
+    const links = safeFetch.extractLinks(
+      `<a href="a.html">A</a><a class="x" href='/b#frag'>B <b>bold</b></a><a href=c.html>C</a><a href="javascript:void(0)">J</a><a name="n">no href</a>`,
+      'https://conf.example/2027/'
+    );
+    assert.deepEqual(links, [
+      { url: 'https://conf.example/2027/a.html', text: 'A' },
+      { url: 'https://conf.example/b', text: 'B bold' },
+      { url: 'https://conf.example/2027/c.html', text: 'C' },
+    ]);
   });
 
   it('never fetches private addresses outside tests', async () => {

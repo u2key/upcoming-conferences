@@ -13,7 +13,7 @@
 - LAN内ログイン: LAN内サーバに置いた署名用コード（PHP または Node.js）で、LAN内の端末がパスワードなしで編集者としてログイン（管理コンソールで発行・無効化。12時間で自動ログアウト）
 - ダークモード（OS 設定に追従、ヘッダーで切り替え可能）
 - 学会の分野（複数可）。分野はタグごとに共通で、フォームにタグを入力すると自動で反映され、保存すると同じタグの全レコードが更新される。一覧のチェックボックスで表示を絞り込み。iframe 用に `?areas=機械学習,ネットワーク&theme=dark` で初期状態を指定可能（iframe 内の既定はライト表示）
-- 更新の提案（ログイン時）: CFPメールなどの文章を貼り付けるとAI（Gemini または Claude）が学会情報を読み取り、変更点を提案。毎日、学会サイトも確認し、前回のURLの年を1つ進めたページが見つかれば次回開催を、未開催の学会のページが変わっていれば日程の変更を提案。提案は確認してから反映する
+- 更新の提案（ログイン時）: CFPメールなどの文章を貼り付けるとAI（Gemini または Claude）が学会情報を読み取り、変更点を提案。6時間ごとに未開催の学会のサイト（登録URLと、そこからリンクされた Call for Papers・Important Dates などのページ）を確認し、内容が変わっていれば日程の変更を提案。毎日1回、前回のURLの年を1つ進めたページが見つかれば次回開催を提案。提案は確認してから反映する
 - 学会はタグ（tag）で識別。タグ単位で「全レコードが非表示」の場合に通知を表示
 - 未登録の学会の登録を促す通知メール（毎月第1月曜日に自動送信、管理コンソールからプレビュー付きで手動送信。受信はユーザごとに選択可能でデフォルトはオン）
 - サーバ側で SameSite=None; Secure 指定のクロスサイト cookie を有効化可能（iframe 埋め込み対応）
@@ -73,7 +73,7 @@ SMTP / メール関連
 - GEMINI_API_VERSION=v1beta（プレビュー版のモデルは v1beta にのみある。使えるモデルの一覧: `curl -H "x-goog-api-key: キー" https://generativelanguage.googleapis.com/v1beta/models`）
 - Claude を使う場合: ANTHROPIC_API_KEY=、CLAUDE_MODEL=claude-opus-5-5、LLM_EFFORT=medium（両方のキーがあるときは LLM_PROVIDER=gemini|anthropic で選択）
 - Gemini API の無料枠（キーのプロジェクトに Cloud Billing がない場合）では、送った内容を Google が製品改善に使い、人が読むことがあります。サーバは送る前にメールアドレスとラベル付きの電話番号を伏せます
-- WATCH_ENABLED=true / WATCH_HOUR=4（毎日この時刻以降に1回、NOTIFICATION_TIMEZONE 基準）
+- WATCH_ENABLED=true / WATCH_INTERVAL_HOURS=6（学会サイトとCFPページの確認間隔）/ WATCH_HOUR=4（次回開催URLの確認は毎日この時刻以降に1回、NOTIFICATION_TIMEZONE 基準）
 - WATCH_MAX_PAGES=200 / WATCH_DELAY_MS=2000（1回に確認するページ数の上限と、アクセスの間隔）
 - WATCH_MAX_AI_CALLS=50 / WATCH_AI_DELAY_MS=5000（毎日の確認が AI を呼ぶ回数の上限と、呼び出しの間隔。GEMINI_WATCH_MODEL の枠に合わせる。上限を超えた分は翌日以降に、前回読んだのが古いページから読む）
 
