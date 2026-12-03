@@ -378,6 +378,37 @@ describe('suggestions', () => {
     assert.equal((await pending()).filter((s) => s.conferenceId === conf.id).length, 1);
   });
 
+  it('retries a busy model, but never a quota error', async () => {
+    let tries = 0;
+    const busy = Object.assign(new Error('{"error":{"code":503,"message":"This model is currently experiencing high demand."}}'), { status: 503 });
+    llm.setClientForTests({
+      models: {
+        generateContent: async () => {
+          tries += 1;
+          if (tries < 3) throw busy;
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"conferences":[]}' };
+        },
+      },
+    });
+    const ok = await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'busy then fine' } });
+    assert.equal(ok.status, 200);
+    assert.equal(tries, 3, 'two retries, then success');
+
+    tries = 0;
+    llm.setClientForTests({ models: { generateContent: async () => { tries += 1; throw busy; } } });
+    const stillBusy = await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'always busy' } });
+    assert.equal(stillBusy.status, 503);
+    assert.match(stillBusy.json.error, /混み合っています/);
+    assert.equal(tries, 3);
+
+    tries = 0;
+    const quota = Object.assign(new Error('{"error":{"code":429,"message":"quota"}}'), { status: 429 });
+    llm.setClientForTests({ models: { generateContent: async () => { tries += 1; throw quota; } } });
+    await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'quota' } });
+    assert.equal(tries, 1, 'a quota error is not retried');
+    llm.setClientForTests(stub);
+  });
+
   it('stops calling the AI for the run once the quota is used up', async () => {
     const limit = Object.assign(new Error('{"error":{"code":429,"message":"Quota exceeded for metric: requests per day"}}'), { status: 429 });
     let tries = 0;

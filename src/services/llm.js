@@ -127,6 +127,8 @@ function redactPersonalInfo(text) {
 
 const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com';
 const GEMINI_TIMEOUT_MS = 120000;
+// Waits before each retry of a temporary failure; tests shorten them
+const GEMINI_RETRY_DELAYS_MS = process.env.NODE_ENV === 'test' ? [1, 1] : [3000, 10000];
 
 /**
  * A minimal Gemini client over the REST API, so the app runs on any Node.js
@@ -232,18 +234,31 @@ function quotaExplanation(err) {
 
 async function callGemini(stub, system, user) {
   const client = stub || geminiClient();
+  const params = {
+    model: config.llm.geminiModel,
+    contents: user,
+    config: {
+      systemInstruction: system,
+      responseMimeType: 'application/json',
+      responseJsonSchema: outputSchema('gemini'),
+      maxOutputTokens: 16384,
+    },
+  };
   let response;
   try {
-    response = await client.models.generateContent({
-      model: config.llm.geminiModel,
-      contents: user,
-      config: {
-        systemInstruction: system,
-        responseMimeType: 'application/json',
-        responseJsonSchema: outputSchema('gemini'),
-        maxOutputTokens: 16384,
-      },
-    });
+    // Google calls 500/503 temporary ("high demand"), so wait and try again a
+    // couple of times. Never on 429: that only uses up more of the quota.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        response = await client.models.generateContent(params);
+        break;
+      } catch (err) {
+        const retryable = err && (err.status === 500 || err.status === 503);
+        if (!retryable || attempt >= GEMINI_RETRY_DELAYS_MS.length) throw err;
+        console.warn(`[llm] Gemini ${err.status}, retrying in ${GEMINI_RETRY_DELAYS_MS[attempt]} ms`);
+        await new Promise((resolve) => setTimeout(resolve, GEMINI_RETRY_DELAYS_MS[attempt]));
+      }
+    }
   } catch (err) {
     const status = err && typeof err.status === 'number' ? err.status : null;
     const code = networkCode(err);
@@ -261,6 +276,7 @@ async function callGemini(stub, system, user) {
     if (status === 404) {
       throw failure(`AIのモデル（${config.llm.geminiModel}）が ${config.llm.geminiApiVersion} にありません。GEMINI_MODEL と GEMINI_API_VERSION を確認してください`, 503);
     }
+    if (status === 500 || status === 503) throw failure('AIが混み合っています。しばらくしてから試してください', 503);
     if (status) throw failure(`AIの呼び出しに失敗しました（${status}）`, 502);
     throw failure(`AIに接続できませんでした（${code || (err && err.message) || '原因不明'}）`, 502);
   }
