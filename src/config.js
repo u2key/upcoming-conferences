@@ -38,6 +38,8 @@ module.exports = {
     // gemini | anthropic; empty picks whichever key is set, Gemini first
     provider: process.env.LLM_PROVIDER || '',
     geminiModel: process.env.GEMINI_MODEL || 'gemini-3.1-pro-preview',
+    // v1beta serves preview models as well as every v1 model
+    geminiApiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
     claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
     effort: process.env.LLM_EFFORT || 'medium',
   },

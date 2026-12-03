@@ -125,7 +125,7 @@ function redactPersonalInfo(text) {
     .replace(/((?:tel|phone|fax|mobile|電話|携帯|ファックス|ＴＥＬ|ＦＡＸ)\s*(?:番号)?\s*[:：.]?\s*)[+＋(（]?[\d０-９][\d０-９\s()（）+.-]{6,}[\d０-９]/gi, '$1[電話番号]');
 }
 
-const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1/models';
+const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com';
 const GEMINI_TIMEOUT_MS = 120000;
 
 /**
@@ -139,6 +139,9 @@ function geminiRestClient(apiKey) {
     models: {
       async generateContent({ model, contents, config: options }) {
         if (!/^[\w.-]+$/.test(model)) throw failure(`GEMINI_MODEL の値が不正です（${model}）`, 503);
+        // Preview models are served only under v1beta, which also serves every v1 model
+        const version = config.llm.geminiApiVersion;
+        if (!/^v1(beta|alpha)?$/.test(version)) throw failure(`GEMINI_API_VERSION の値が不正です（${version}）`, 503);
         const body = {
           contents: [{ parts: [{ text: contents }], role: 'user' }],
           systemInstruction: { parts: [{ text: options.systemInstruction }], role: 'user' },
@@ -148,7 +151,7 @@ function geminiRestClient(apiKey) {
             responseJsonSchema: options.responseJsonSchema,
           },
         };
-        const res = await fetch(`${GEMINI_ENDPOINT}/${model}:generateContent`, {
+        const res = await fetch(`${GEMINI_ENDPOINT}/${version}/models/${model}:generateContent`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(body),
@@ -216,7 +219,9 @@ async function callGemini(stub, system, user) {
     }
     if (status === 400) throw failure(`AIへのリクエストが受け付けられませんでした（${detail.slice(0, 200)}）`, 502);
     if (status === 429) throw failure('AIの利用上限に達しました。しばらくしてから試してください', 503);
-    if (status === 404) throw failure(`AIのモデル（${config.llm.geminiModel}）が見つかりません。GEMINI_MODEL を確認してください`, 503);
+    if (status === 404) {
+      throw failure(`AIのモデル（${config.llm.geminiModel}）が ${config.llm.geminiApiVersion} にありません。GEMINI_MODEL と GEMINI_API_VERSION を確認してください`, 503);
+    }
     if (status) throw failure(`AIの呼び出しに失敗しました（${status}）`, 502);
     throw failure(`AIに接続できませんでした（${code || (err && err.message) || '原因不明'}）`, 502);
   }

@@ -297,11 +297,11 @@ describe('suggestions', () => {
         config: { systemInstruction: 'sys', responseMimeType: 'application/json', responseJsonSchema: { type: 'object' }, maxOutputTokens: 16384 },
       });
       assert.equal(res.text, '{"conferences":[]}', 'thought parts are not the answer');
-      assert.equal(sent[0].url, 'https://generativelanguage.googleapis.com/v1/models/gemini-3.1-pro-preview:generateContent');
+      assert.equal(sent[0].url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro-preview:generateContent');
       assert.equal(sent[0].init.method, 'POST');
       assert.equal(sent[0].init.headers['x-goog-api-key'], 'the-key');
       assert.ok(!sent[0].url.includes('the-key'), 'the key never goes in the URL');
-      // The body @google/genai 3.7.0 sends for the same call, key order included
+      // The body @google/genai 3.7.0 sends for the same call (v1 or v1beta alike), key order included
       assert.equal(
         sent[0].init.body,
         JSON.stringify({
