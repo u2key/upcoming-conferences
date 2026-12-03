@@ -885,7 +885,17 @@ function setupSuggestions() {
     read.disabled = true;
     status.textContent = '読み取り中です…（数十秒かかることがあります）';
     try {
-      const result = await api('/api/suggestions/from-text', { method: 'POST', body: { text: text.value } });
+      // The read runs in the background on the server; ask for its result until it is done
+      const { jobId } = await api('/api/suggestions/from-text', { method: 'POST', body: { text: text.value } });
+      const started = Date.now();
+      let result;
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        result = await api(`/api/suggestions/from-text/${jobId}`);
+        if (result.status !== 'running') break;
+        if (Date.now() - started > 5 * 60 * 1000) throw new Error('読み取りが終わりませんでした。しばらくしてから「更新の提案」を開き直してください');
+        status.textContent = `読み取り中です…（${Math.round((Date.now() - started) / 1000)}秒）`;
+      }
       text.value = '';
       status.textContent = result.created.length
         ? `${result.created.length}件の提案を作りました。内容を確認してください。`

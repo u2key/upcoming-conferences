@@ -160,10 +160,16 @@ function knownConferences() {
 }
 
 /** Read pasted text (an email, a page) and store what it would change. */
-async function fromText(text, userId) {
+/** The text to read, trimmed; throws a 400 when it is empty or too long. */
+function readableText(text) {
   const document = typeof text === 'string' ? text.trim() : '';
   if (!document) throw failure('文章を入力してください', 400);
   if (document.length > MAX_TEXT_LENGTH) throw failure(`文章は${MAX_TEXT_LENGTH}文字までです`, 400);
+  return document;
+}
+
+async function fromText(text, userId) {
+  const document = readableText(text);
   const proposals = await llm.extractConferences({ document, known: knownConferences() });
   const created = [];
   for (const proposal of proposals) {
@@ -244,6 +250,7 @@ function apply(id, userId) {
 module.exports = {
   KINDS,
   MAX_TEXT_LENGTH,
+  readableText,
   sanitize,
   suggestFromProposal,
   knownConferences,

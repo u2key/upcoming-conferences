@@ -24,7 +24,8 @@ async function api(path, options = {}) {
     try {
       data = JSON.parse(text);
     } catch {
-      data = { error: text };
+      // An HTML error page from the proxy (502, 504, ...) is not a message to show
+      data = { error: `サーバーとの通信でエラーが発生しました（${res.status}${res.status === 504 ? '：応答待ちの時間切れ' : ''}）` };
     }
   }
   if (!res.ok) {
