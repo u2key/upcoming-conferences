@@ -897,11 +897,12 @@ function setupSuggestions() {
         status.textContent = `読み取り中です…（${Math.round((Date.now() - started) / 1000)}秒）`;
       }
       text.value = '';
-      status.textContent = result.created.length
+      const by = result.model ? `（${result.model}）` : '';
+      status.textContent = by + (result.created.length
         ? `${result.created.length}件の提案を作りました。内容を確認してください。`
         : result.found
           ? '読み取った情報は、登録済みの内容と同じでした。'
-          : '学会の情報は見つかりませんでした。';
+          : '学会の情報は見つかりませんでした。');
       await loadSuggestions();
     } catch (err) {
       status.textContent = err.message;

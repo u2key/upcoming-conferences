@@ -452,13 +452,75 @@ describe('suggestions', () => {
     const stillBusy = await readText({ cookie: admin, body: { text: 'always busy' } });
     assert.equal(stillBusy.status, 503);
     assert.match(stillBusy.json.error, /混み合っています/);
-    assert.equal(tries, 3);
+    assert.equal(tries, 15, 'three tries on each of the five models in the chain');
 
     tries = 0;
     const quota = Object.assign(new Error('{"error":{"code":429,"message":"quota"}}'), { status: 429 });
     llm.setClientForTests({ models: { generateContent: async () => { tries += 1; throw quota; } } });
     await readText({ cookie: admin, body: { text: 'quota' } });
-    assert.equal(tries, 1, 'a quota error is not retried');
+    assert.equal(tries, 5, 'a quota error is not retried: one call per model, then on to the next');
+    llm.setClientForTests(stub);
+  });
+
+  it('switches to the next model when one runs out, and leaves it alone for a while', async () => {
+    const asked = [];
+    const quota = Object.assign(
+      new Error(JSON.stringify({ error: { code: 429, message: 'quota', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '3600s' }] } })),
+      { status: 429 }
+    );
+    const busy = Object.assign(new Error('{"error":{"code":503,"message":"high demand"}}'), { status: 503 });
+    let behaviour = {};
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          asked.push(req.model);
+          const b = behaviour[req.model];
+          if (b) throw b;
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"conferences":[]}' };
+        },
+      },
+    });
+    const read = async () => (await readText({ cookie: admin, body: { text: 'fallback please' } })).json;
+
+    behaviour = { 'gemini-4-hydrogen': quota };
+    const first = await read();
+    assert.equal(first.status, 'done');
+    assert.equal(first.model, 'gemini-3.8-flash', 'the next model answered');
+    assert.deepEqual(asked, ['gemini-4-hydrogen', 'gemini-3.8-flash']);
+
+    // The exhausted model rests: the next read goes straight to the one that works
+    asked.length = 0;
+    assert.equal((await read()).model, 'gemini-3.8-flash');
+    assert.deepEqual(asked, ['gemini-3.8-flash']);
+
+    // A model still busy after its retries is passed over too
+    asked.length = 0;
+    behaviour = { 'gemini-3.8-flash': busy };
+    assert.equal((await read()).model, 'gemini-3.6-flash');
+    assert.deepEqual(asked, ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.6-flash']);
+
+    // A model too slow to answer is passed over as well
+    asked.length = 0;
+    behaviour = { 'gemini-3.6-flash': Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }) };
+    assert.equal((await read()).model, 'gemini-3-flash-preview');
+    assert.deepEqual(asked, ['gemini-3.6-flash', 'gemini-3-flash-preview']);
+
+    // A refusal is about the text, not the model: no switching
+    asked.length = 0;
+    llm.setClientForTests({ models: { generateContent: async (req) => { asked.push(req.model); return { candidates: [{ finishReason: 'SAFETY' }], text: '' }; } } });
+    const refused = await readText({ cookie: admin, body: { text: 'refused' } });
+    assert.equal(refused.status, 422);
+    assert.deepEqual(asked, ['gemini-4-hydrogen']);
+
+    // Every model resting: say so without calling anything
+    asked.length = 0;
+    llm.setClientForTests({ models: { generateContent: async (req) => { asked.push(req.model); throw quota; } } });
+    await read();
+    assert.equal(asked.length, 5);
+    asked.length = 0;
+    const allOut = await readText({ cookie: admin, body: { text: 'all out' } });
+    assert.equal(asked.length, 0);
+    assert.match(allOut.json.error, /すべて使い切りました（約60分後に再開します）/);
     llm.setClientForTests(stub);
   });
 
@@ -473,7 +535,7 @@ describe('suggestions', () => {
     getDb().prepare('DELETE FROM page_checks').run();
     const report = await watcher.runAll();
     assert.equal(report.llmStopped, true);
-    assert.equal(tries, 1, 'one failed call, not one per page');
+    assert.equal(tries, 3, 'one failed call per model in the check\'s chain, not one per page');
     assert.match(report.errors.join('\n'), /requests per day/);
     // Nothing remembered, so the pages are read on the next run
     assert.equal(getDb().prepare('SELECT COUNT(*) AS c FROM page_checks').get().c, 0);

@@ -176,7 +176,7 @@ async function fromText(text, userId) {
     const suggestion = suggestFromProposal(proposal, { kind: 'text', source: '貼り付けた文章', userId });
     if (suggestion) created.push(suggestion);
   }
-  return { created, found: proposals.length };
+  return { created, found: proposals.length, model: proposals.model };
 }
 
 function toPublic(row) {

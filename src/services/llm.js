@@ -14,6 +14,7 @@ let testStub = null;
 /** Tests replace the API with a stub for the given provider. */
 function setClientForTests(stub, provider = 'gemini') {
   testStub = stub ? { stub, provider } : null;
+  cooldowns.clear();
 }
 
 /** The provider in use: LLM_PROVIDER if set, else whichever key is present, Gemini first. */
@@ -243,62 +244,124 @@ function quotaExplanation(err) {
   return parts.length ? parts.join('。') : null;
 }
 
-async function callGemini(stub, system, user, purpose) {
-  // Free-tier quotas are per model, so the daily check uses its own model and leaves people theirs
-  const model = purpose === 'watch' ? config.llm.geminiWatchModel : config.llm.geminiModel;
-  const setting = purpose === 'watch' ? 'GEMINI_WATCH_MODEL' : 'GEMINI_MODEL';
-  const client = stub || geminiClient();
-  const params = {
-    model,
-    contents: user,
-    config: {
-      systemInstruction: system,
-      responseMimeType: 'application/json',
-      responseJsonSchema: outputSchema('gemini'),
-      maxOutputTokens: 16384,
-    },
-  };
-  let response;
+/**
+ * Models resting after a quota or capacity failure: model -> time it may be
+ * tried again. In memory, so a restart simply tries every model afresh.
+ */
+const cooldowns = new Map();
+
+/** Seconds Google asks us to wait (RetryInfo), or null. */
+function retryDelaySeconds(err) {
+  const text = String((err && err.message) || '');
   try {
-    // Google calls 500/503 temporary ("high demand"), so wait and try again a
-    // couple of times. Never on 429: that only uses up more of the quota.
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        response = await client.models.generateContent(params);
-        break;
-      } catch (err) {
-        const retryable = err && (err.status === 500 || err.status === 503);
-        if (!retryable || attempt >= GEMINI_RETRY_DELAYS_MS.length) throw err;
-        console.warn(`[llm] Gemini ${err.status}, retrying in ${GEMINI_RETRY_DELAYS_MS[attempt]} ms`);
-        await new Promise((resolve) => setTimeout(resolve, GEMINI_RETRY_DELAYS_MS[attempt]));
-      }
-    }
-  } catch (err) {
-    const status = err && typeof err.status === 'number' ? err.status : null;
-    const code = networkCode(err);
-    const detail = apiMessage(err);
-    console.error('[llm] Gemini request failed:', status ?? '-', code ?? '-', status === 429 ? String(err.message).slice(0, 2000) : detail);
-    if (status === 401 || status === 403 || /API_KEY_INVALID|API key not valid|API key expired/i.test(String(err && err.message))) {
-      throw failure('AIのAPIキーが無効です。.env の GEMINI_API_KEY を確認してください', 503);
-    }
-    if (status === 400) throw failure(`AIへのリクエストが受け付けられませんでした（${detail.slice(0, 200)}）`, 502);
-    if (status === 429) {
-      // Google's text says which limit (per minute or per day), which decides how long to wait
-      const why = quotaExplanation(err) || detail.slice(0, 300);
-      throw Object.assign(failure(`AIの利用上限に達しました：${why}`, 503), { rateLimited: true });
-    }
-    if (status === 404) {
-      throw failure(`AIのモデル（${model}）が ${config.llm.geminiApiVersion} にありません。${setting} と GEMINI_API_VERSION を確認してください`, 503);
-    }
-    if (status === 500 || status === 503) throw failure('AIが混み合っています。しばらくしてから試してください', 503);
-    if (status) throw failure(`AIの呼び出しに失敗しました（${status}）`, 502);
-    throw failure(`AIに接続できませんでした（${code || (err && err.message) || '原因不明'}）`, 502);
+    const body = JSON.parse(text.slice(text.indexOf('{')));
+    const retry = ((body && body.error && body.error.details) || []).find((d) => /RetryInfo$/.test(String(d['@type'])));
+    const seconds = retry ? parseFloat(retry.retryDelay) : NaN;
+    return Number.isFinite(seconds) ? seconds : null;
+  } catch {
+    return null;
   }
-  if (response.promptFeedback && response.promptFeedback.blockReason) throw failure('AIがこの文章の読み取りを断りました', 422);
-  const finish = response.candidates && response.candidates[0] && response.candidates[0].finishReason;
-  if (finish === 'MAX_TOKENS') throw failure('文章が長すぎて読み取りきれませんでした', 422);
-  if (finish && finish !== 'STOP') throw failure('AIがこの文章の読み取りを断りました', 422);
-  return response.text || '';
+}
+
+/** How long to leave a model alone after this failure, or null when another model wouldn't help. */
+function restFor(err) {
+  const status = err && err.status;
+  if (status === 429) return Math.max(60, retryDelaySeconds(err) ?? 3600) * 1000;
+  if (status === 500 || status === 503) return 5 * 60 * 1000; // busy even after retries
+  if (networkCode(err) === 'TIMEOUT') return 5 * 60 * 1000; // too slow to answer: busy in another way
+  if (status === 404) return 24 * 60 * 60 * 1000; // not served under this API version
+  return null;
+}
+
+/** The message people see for a Gemini error. */
+function geminiFailure(err, model, setting) {
+  const status = err && typeof err.status === 'number' ? err.status : null;
+  const code = networkCode(err);
+  const detail = apiMessage(err);
+  if (status === 401 || status === 403 || /API_KEY_INVALID|API key not valid|API key expired/i.test(String(err && err.message))) {
+    return failure('AIのAPIキーが無効です。.env の GEMINI_API_KEY を確認してください', 503);
+  }
+  if (status === 400) return failure(`AIへのリクエストが受け付けられませんでした（${detail.slice(0, 200)}）`, 502);
+  if (status === 429) {
+    // Google's text says which limit (per minute or per day), which decides how long to wait
+    const why = quotaExplanation(err) || detail.slice(0, 300);
+    return Object.assign(failure(`AIの利用上限に達しました：${why}`, 503), { rateLimited: true });
+  }
+  if (status === 404) {
+    return failure(`AIのモデル（${model}）が ${config.llm.geminiApiVersion} にありません。${setting} と GEMINI_API_VERSION を確認してください`, 503);
+  }
+  if (status === 500 || status === 503) return failure('AIが混み合っています。しばらくしてから試してください', 503);
+  if (status) return failure(`AIの呼び出しに失敗しました（${status}）`, 502);
+  return failure(`AIに接続できませんでした（${code || (err && err.message) || '原因不明'}）`, 502);
+}
+
+/** Ask one model, retrying a couple of times while Google says it is busy. Never on 429. */
+async function askGeminiModel(client, params) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await client.models.generateContent(params);
+    } catch (err) {
+      const retryable = err && (err.status === 500 || err.status === 503);
+      if (!retryable || attempt >= GEMINI_RETRY_DELAYS_MS.length) throw err;
+      console.warn(`[llm] Gemini ${params.model} ${err.status}, retrying in ${GEMINI_RETRY_DELAYS_MS[attempt]} ms`);
+      await new Promise((resolve) => setTimeout(resolve, GEMINI_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
+/**
+ * Ask the configured model, falling back down the list when one is out of
+ * quota, busy, or not served, and resting that one for a while.
+ * @returns {Promise<{ text: string, model: string }>}
+ */
+async function callGemini(stub, system, user, purpose) {
+  // Free-tier quotas are per model, so the site check has its own list and leaves people theirs
+  const watching = purpose === 'watch';
+  const setting = watching ? 'GEMINI_WATCH_MODEL' : 'GEMINI_MODEL';
+  const chain = [
+    ...new Set([watching ? config.llm.geminiWatchModel : config.llm.geminiModel, ...(watching ? config.llm.geminiWatchFallbackModels : config.llm.geminiFallbackModels)]),
+  ];
+  const now = Date.now();
+  const ready = chain.filter((m) => !(cooldowns.get(m) > now));
+  if (!ready.length) {
+    const soonest = Math.min(...chain.map((m) => cooldowns.get(m)));
+    throw Object.assign(failure(`AIの利用上限に達しました：使えるモデルをすべて使い切りました（約${Math.max(1, Math.round((soonest - now) / 60000))}分後に再開します）`, 503), { rateLimited: true });
+  }
+  const client = stub || geminiClient();
+
+  let lastError = null;
+  for (const model of ready) {
+    let response;
+    try {
+      response = await askGeminiModel(client, {
+        model,
+        contents: user,
+        config: {
+          systemInstruction: system,
+          responseMimeType: 'application/json',
+          responseJsonSchema: outputSchema('gemini'),
+          maxOutputTokens: 16384,
+        },
+      });
+    } catch (err) {
+      const rest = restFor(err);
+      const code = networkCode(err);
+      const why = (err && err.status === 429 && quotaExplanation(err)) || apiMessage(err).replace(/\s+/g, ' ').slice(0, 300);
+      console.error('[llm] Gemini request failed:', model, err && err.status != null ? err.status : '-', code ?? '-', why);
+      if (rest == null) throw geminiFailure(err, model, setting);
+      cooldowns.set(model, Date.now() + rest);
+      lastError = geminiFailure(err, model, setting);
+      const next = ready[ready.indexOf(model) + 1];
+      if (next) console.warn(`[llm] switching from ${model} to ${next}`);
+      continue;
+    }
+    if (response.promptFeedback && response.promptFeedback.blockReason) throw failure('AIがこの文章の読み取りを断りました', 422);
+    const finish = response.candidates && response.candidates[0] && response.candidates[0].finishReason;
+    if (finish === 'MAX_TOKENS') throw failure('文章が長すぎて読み取りきれませんでした', 422);
+    if (finish && finish !== 'STOP') throw failure('AIがこの文章の読み取りを断りました', 422);
+    return { text: response.text || '', model };
+  }
+  throw lastError;
 }
 
 // Server-side fallback on a safety decline is available for these Claude models only
@@ -360,8 +423,10 @@ async function extractConferences({ document, known = [], target = null, purpose
     .join('\n');
   const user = `${reference}\n\n<document>\n${fence(redactPersonalInfo(document))}\n</document>`;
   const stub = testStub ? testStub.stub : null;
-  const text =
-    provider() === 'anthropic' ? await callClaude(stub, SYSTEM_PROMPT, user) : await callGemini(stub, SYSTEM_PROMPT, user, purpose);
+  const { text, model } =
+    provider() === 'anthropic'
+      ? { text: await callClaude(stub, SYSTEM_PROMPT, user), model: config.llm.claudeModel }
+      : await callGemini(stub, SYSTEM_PROMPT, user, purpose);
 
   let parsed;
   try {
@@ -369,7 +434,9 @@ async function extractConferences({ document, known = [], target = null, purpose
   } catch {
     throw failure('AIの応答を読み取れませんでした', 502);
   }
-  return Array.isArray(parsed && parsed.conferences) ? parsed.conferences : [];
+  const proposals = Array.isArray(parsed && parsed.conferences) ? parsed.conferences : [];
+  proposals.model = model; // which model answered, after any fallback
+  return proposals;
 }
 
 module.exports = {

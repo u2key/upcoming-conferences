@@ -5,6 +5,14 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const rootDir = path.join(__dirname, '..');
 
+/** A comma-separated list of model names; an empty setting means no fallback. */
+function modelList(value, fallback) {
+  return (value === undefined ? fallback : value)
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+}
+
 module.exports = {
   port: parseInt(process.env.PORT || '33330', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -41,6 +49,9 @@ module.exports = {
     geminiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
     // The daily check: a Flash-Lite model has a far larger free quota (about 500 calls a day)
     geminiWatchModel: process.env.GEMINI_WATCH_MODEL || 'gemini-3.5-flash-lite',
+    // Tried in order when a model is out of quota, busy or not served (each free-tier quota is per model)
+    geminiFallbackModels: modelList(process.env.GEMINI_FALLBACK_MODELS, 'gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3-flash-preview,gemini-3.5-flash-lite'),
+    geminiWatchFallbackModels: modelList(process.env.GEMINI_WATCH_FALLBACK_MODELS, 'gemini-3.1-flash-lite,gemini-2.5-flash-lite'),
     // v1beta serves preview models as well as every v1 model
     geminiApiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
     claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
