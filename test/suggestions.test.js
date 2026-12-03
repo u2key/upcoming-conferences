@@ -248,7 +248,7 @@ describe('suggestions', () => {
     assert.equal(refused.status, 422);
     assert.equal((await pending()).length, 0);
 
-    // Editors may use it; only admins start a site check
+    // Editors see and act on suggestions; only admins make the AI work or start a site check
     const app = await request('POST', '/api/auth/register', {
       body: { email: 'ed@example.com', fullName: 'Ed', affiliation: 'L', username: 'ed', password: 'password1' },
     });
@@ -256,6 +256,10 @@ describe('suggestions', () => {
     const editor = (await request('POST', '/api/auth/login', { body: { username: 'ed', password: 'password1' } })).cookie;
     assert.equal((await request('GET', '/api/suggestions', { cookie: editor })).status, 200);
     assert.equal((await request('POST', '/api/suggestions/check', { cookie: editor })).status, 403);
+    assert.equal((await request('POST', '/api/suggestions/check', { cookie: editor, body: { what: 'daily' } })).status, 403);
+    assert.equal((await readText({ cookie: editor, body: { text: 'KnownConf 2027' } })).status, 403);
+    assert.equal((await request('POST', '/api/suggestions/tagging', { cookie: editor })).status, 403);
+    assert.equal((await request('POST', '/api/suggestions/check', { cookie: admin, body: { what: 'everything' } })).status, 400);
   });
 
   it('removes contact details before sending, and can use Claude instead', async () => {
@@ -878,6 +882,41 @@ describe('suggestions', () => {
       assert.equal(asked.filter((a) => a === 'search').length, 2, 'each watch model tried once, then searching stops for the run');
     } finally {
       llm.setClientForTests(stub); // also clears the rests
+    }
+  });
+
+  it('lets an admin run the daily check by hand, searching again at once', async () => {
+    await add({ name: 'HandRun Forum 2026', tag: 'handrun', startDate: '2026-04-01', endDate: '2026-04-02', website: `${base}/handrun-old/` });
+    const searched = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (req.config.tools) searched.push(JSON.parse(req.contents).last_edition.tag);
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"found":false,"series_areas":[],"conference_tags":[],"conferences":[]}' };
+        },
+      },
+    });
+    require('../src/config').watch.maxAiCalls = 50;
+    try {
+      // The schedule searched it a moment ago
+      getDb().prepare(`INSERT OR REPLACE INTO tagging_asked (key) VALUES ('search:handrun')`).run();
+      await watcher.runAll({ pages: false });
+      assert.ok(!searched.includes('handrun'), 'the schedule waits 14 days');
+
+      const report = await watcher.runNow('daily', new Date('2027-05-01T03:04:00Z'));
+      assert.ok(searched.includes('handrun'), 'a manual run asks again');
+      assert.equal(report.checked, 0, 'daily only: the pages are not read');
+      const shown = (await request('GET', '/api/suggestions', { cookie: admin })).json;
+      assert.deepEqual([shown.lastDailyRun.day, shown.lastDailyRun.manual], ['2027-05-01 12:04', true]);
+      assert.equal(shown.lastDailyRun.summary.searched, report.searched);
+
+      // Through the API it starts in the background
+      const res = await request('POST', '/api/suggestions/check', { cookie: admin, body: { what: 'daily' } });
+      assert.equal(res.status, 202);
+      while (watcher.isRunning()) await new Promise((resolve) => setTimeout(resolve, 5));
+    } finally {
+      require('../src/config').watch.maxAiCalls = 3;
+      llm.setClientForTests(stub);
     }
   });
 

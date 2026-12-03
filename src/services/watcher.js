@@ -214,13 +214,16 @@ function namesEdition(text, conf, tag, year) {
  * asked again only after SEARCH_AGAIN_DAYS, and an answer becomes a suggestion
  * only once its page, opened here, names the series and the new year.
  */
-async function searchNextEditions({ robotsCache, report, pause }) {
+async function searchNextEditions({ robotsCache, report, pause, manual = false }) {
   if (!llm.canSearch()) return;
   const db = getDb();
   const all = conferences.list({ includeHidden: true });
   const knownSites = new Set(all.map((c) => c.website).filter(Boolean));
+  // An admin's manual run searches again at once; the daily one waits SEARCH_AGAIN_DAYS
   const recentlyAsked = new Set(
-    db.prepare(`SELECT key FROM tagging_asked WHERE key LIKE 'search:%' AND asked_at >= datetime('now', ?)`).all(`-${SEARCH_AGAIN_DAYS} days`).map((r) => r.key)
+    manual
+      ? []
+      : db.prepare(`SELECT key FROM tagging_asked WHERE key LIKE 'search:%' AND asked_at >= datetime('now', ?)`).all(`-${SEARCH_AGAIN_DAYS} days`).map((r) => r.key)
   );
   // A series that already has a next edition waiting for review needs no search
   const pendingTags = new Set(
@@ -361,11 +364,11 @@ async function useAiCall(report) {
 }
 
 /** Propose areas and tags for what lacks them, in one AI call. */
-async function suggestTags(report) {
+async function suggestTags(report, manual = false) {
   if (!llm.isEnabled() || report.llmStopped) return;
   if (!(await useAiCall(report))) return;
   try {
-    const result = await suggestions.suggestTagging({ purpose: 'watch', fromWatcher: true });
+    const result = await suggestions.suggestTagging({ purpose: 'watch', fromWatcher: !manual });
     if (result.nothingToAsk) report.aiCalls -= 1; // no call was made
     report.suggested += result.created.length;
     report.tagged = result.created.length;
@@ -376,7 +379,7 @@ async function suggestTags(report) {
 }
 
 /** One full pass. Concurrent calls return null instead of running twice. */
-async function runAll({ probe = true, pages = true } = {}) {
+async function runAll({ probe = true, pages = true, manual = false } = {}) {
   if (running) return null;
   running = true;
   const report = {
@@ -399,8 +402,8 @@ async function runAll({ probe = true, pages = true } = {}) {
     if (probe) await probeNextEditions({ robotsCache, report, pause });
     if (pages) await checkPages({ robotsCache, report, pause });
     // Once a day, after the pages, so they get the AI budget first
-    if (probe) await searchNextEditions({ robotsCache, report, pause });
-    if (probe) await suggestTags(report);
+    if (probe) await searchNextEditions({ robotsCache, report, pause, manual });
+    if (probe) await suggestTags(report, manual);
   } finally {
     running = false;
   }
@@ -416,10 +419,11 @@ function localDayAndHour(now) {
     month: '2-digit',
     day: '2-digit',
     hour: 'numeric',
+    minute: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(now);
   const get = (type) => parts.find((p) => p.type === type).value;
-  return { day: `${get('year')}-${get('month')}-${get('day')}`, hour: Number(get('hour')) };
+  return { day: `${get('year')}-${get('month')}-${get('day')}`, hour: Number(get('hour')), minute: Number(get('minute')) };
 }
 
 /**
@@ -447,11 +451,48 @@ async function runIfDue(now = new Date()) {
   return report;
 }
 
-/** The latest page check, for showing when the sites were last looked at. */
-function lastRun() {
-  const row = getDb().prepare(`SELECT * FROM watch_runs WHERE day LIKE 'pages %' ORDER BY day DESC LIMIT 1`).get();
-  return row ? { day: row.day.replace(/^pages /, ''), finishedAt: row.finished_at, summary: row.summary ? JSON.parse(row.summary) : null } : null;
+/**
+ * Run now, at an admin's request: 'pages', 'daily' (next editions and
+ * tagging) or both. Unlike the schedule it searches and tags again at once.
+ * Recorded in watch_runs as 'pages manual <local time>' / 'probe manual ...',
+ * which leaves the scheduled runs' keys alone. Null when a run is going on.
+ */
+async function runNow(what = null, now = new Date()) {
+  if (running) return null;
+  const pages = what !== 'daily';
+  const probe = what !== 'pages';
+  const { day, hour, minute } = localDayAndHour(now);
+  const stamp = `${day} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const keys = [pages && `pages manual ${stamp}`, probe && `probe manual ${stamp}`].filter(Boolean);
+  const db = getDb();
+  for (const key of keys) db.prepare(`INSERT OR REPLACE INTO watch_runs (day) VALUES (?)`).run(key);
+  const report = await runAll({ probe, pages, manual: true });
+  if (!report) return null;
+  for (const key of keys) {
+    db.prepare(`UPDATE watch_runs SET finished_at = datetime('now'), summary = ? WHERE day = ?`).run(JSON.stringify(report), key);
+  }
+  return report;
 }
+
+/** The latest run of a kind ('pages' or 'probe'), scheduled or manual, for showing when it last ran. */
+function latestRun(kind) {
+  const row = getDb()
+    .prepare(`SELECT * FROM watch_runs WHERE day LIKE ? ORDER BY started_at DESC, rowid DESC LIMIT 1`)
+    .get(`${kind} %`);
+  if (!row) return null;
+  const manual = row.day.startsWith(`${kind} manual `);
+  return {
+    day: row.day.replace(new RegExp(`^${kind} (manual )?`), ''),
+    manual,
+    finishedAt: row.finished_at,
+    summary: row.summary ? JSON.parse(row.summary) : null,
+  };
+}
+
+/** The latest page check, for showing when the sites were last looked at. */
+const lastRun = () => latestRun('pages');
+/** The latest daily check (next editions and tagging). */
+const lastDailyRun = () => latestRun('probe');
 
 function startWatcher() {
   if (!config.watch.enabled) return;
@@ -460,4 +501,4 @@ function startWatcher() {
   setInterval(check, 30 * 60 * 1000).unref();
 }
 
-module.exports = { nextEditionUrl, cfpLinks, namesEdition, runAll, runIfDue, isRunning, lastRun, startWatcher };
+module.exports = { nextEditionUrl, cfpLinks, namesEdition, runAll, runNow, runIfDue, isRunning, lastRun, lastDailyRun, startWatcher };

@@ -827,12 +827,10 @@ async function loadSuggestions() {
   document.getElementById('suggest-llm-hint').textContent = suggestionState.llmEnabled
     ? `貼り付けた文章はAI（${suggestionState.llmProvider}）に送られて読み取られます。メールアドレスと電話番号は送る前に伏せます。読み取った内容は提案として下に並び、確認してから反映します。`
     : '文章からの読み取りは、サーバーにAIのAPIキーが設定されると使えます。サイトの確認による提案は届きます。';
-  const run = suggestionState.lastRun;
+  const when = (run) => (run ? `${run.day}${run.manual ? '（手動）' : ''}` : 'まだありません');
   document.getElementById('watch-status').textContent = suggestionState.watching
     ? 'サイトを確認中です…'
-    : run
-      ? `最終確認: ${run.day}`
-      : '';
+    : `最終確認: サイト ${when(suggestionState.lastRun)} ／ 次回開催・タグ ${when(suggestionState.lastDailyRun)}`;
   renderSuggestions();
 }
 
@@ -881,16 +879,23 @@ function setupSuggestions() {
   document.getElementById('btn-close-suggest').addEventListener('click', close);
   closeOnBackdropClick(backdrop, close);
 
-  const watchNow = document.getElementById('btn-watch-now');
-  watchNow.hidden = !currentUser.isAdmin;
-  watchNow.addEventListener('click', async () => {
-    try {
-      await api('/api/suggestions/check', { method: 'POST' });
-      document.getElementById('watch-status').textContent = 'サイトの確認を始めました。数分後に開き直してください。';
-    } catch (err) {
-      alert(err.message);
-    }
-  });
+  // Everything that calls the AI is for admins; editors review what arrives
+  document.getElementById('suggest-ai').hidden = !currentUser.isAdmin;
+  document.getElementById('suggest-admin-only').hidden = currentUser.isAdmin;
+  const startCheck = (buttonId, what, message) => {
+    const btn = document.getElementById(buttonId);
+    btn.hidden = !currentUser.isAdmin;
+    btn.addEventListener('click', async () => {
+      try {
+        await api('/api/suggestions/check', { method: 'POST', body: { what } });
+        document.getElementById('watch-status').textContent = message;
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+  };
+  startCheck('btn-watch-now', 'pages', 'サイトの確認を始めました。数分後に開き直してください。');
+  startCheck('btn-daily-now', 'daily', '次回開催とタグ・分野の確認を始めました。数分後に開き直してください。');
 
   const tagging = document.getElementById('btn-suggest-tagging');
   tagging.addEventListener('click', async () => {

@@ -204,6 +204,8 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="suggest-modal-title">
       <h3 id="suggest-modal-title">更新の提案</h3>
       <div class="modal-body">
+        <p class="hint" id="suggest-admin-only" hidden>AIによる読み取りと提案は管理者が実行します。届いた提案はここで確認して反映できます。</p>
+        <div id="suggest-ai" hidden>
         <div class="form-field">
           <label for="suggest-text">メールやWebページの文章から読み取る</label>
           <textarea id="suggest-text" rows="6" maxlength="30000" placeholder="CFPのメールや学会ページの文章を貼り付けてください"></textarea>
@@ -214,11 +216,13 @@
           <button type="button" class="btn btn-secondary" id="btn-suggest-tagging">AIでタグ・分野を提案</button>
           <span id="suggest-status" class="hint" role="status"></span>
         </div>
+        </div>
         <div id="suggest-list" class="suggest-list"></div>
       </div>
       <div class="modal-footer">
         <span id="watch-status" class="hint"></span>
-        <button type="button" class="btn btn-secondary" id="btn-watch-now" hidden>今すぐサイトを確認</button>
+        <button type="button" class="btn btn-secondary" id="btn-watch-now" hidden title="6時間ごとの確認：未開催の学会サイトとCFPページを読む">今すぐサイトを確認</button>
+        <button type="button" class="btn btn-secondary" id="btn-daily-now" hidden title="毎日の確認：次回開催の検索とタグ・分野の提案">次回開催・タグを今すぐ探す</button>
         <button type="button" class="btn btn-secondary" id="btn-close-suggest">閉じる</button>
       </div>
     </div>

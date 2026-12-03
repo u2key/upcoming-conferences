@@ -48,6 +48,7 @@ router.get('/', (_req, res) => {
       llmProvider: llm.isEnabled() ? llm.providerLabel() : null,
       watching: watcher.isRunning(),
       lastRun: watcher.lastRun(),
+      lastDailyRun: watcher.lastDailyRun(),
       suggestions: suggestions.listPending(),
     });
   } catch (err) {
@@ -82,8 +83,8 @@ function startJob(userId, work) {
 
 const hasRunningJob = (userId) => [...jobs.values()].some((job) => job.userId === userId && job.status === 'running');
 
-/** POST /api/suggestions/from-text — body: { text }. Returns 202 { jobId }. */
-router.post('/from-text', (req, res) => {
+/** POST /api/suggestions/from-text — body: { text }. Returns 202 { jobId }. Admin only, since it spends the AI quota. */
+router.post('/from-text', requireAdmin, (req, res) => {
   try {
     dropOldJobs();
     if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（GEMINI_API_KEY）' });
@@ -98,8 +99,8 @@ router.post('/from-text', (req, res) => {
   }
 });
 
-/** POST /api/suggestions/tagging — ask the AI for missing areas and tags. Returns 202 { jobId }. */
-router.post('/tagging', (req, res) => {
+/** POST /api/suggestions/tagging — ask the AI for missing areas and tags. Returns 202 { jobId }. Admin only. */
+router.post('/tagging', requireAdmin, (req, res) => {
   dropOldJobs();
   if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（GEMINI_API_KEY）' });
   if (hasRunningJob(req.user.id)) return res.status(409).json({ error: '前の読み取りがまだ終わっていません' });
@@ -118,9 +119,12 @@ router.get(['/jobs/:jobId', '/from-text/:jobId'], (req, res) => {
 });
 
 /** POST /api/suggestions/check — run the website check now (admin only) */
-router.post('/check', requireAdmin, (_req, res) => {
+router.post('/check', requireAdmin, (req, res) => {
   if (watcher.isRunning()) return res.status(409).json({ error: 'サイトの確認を実行中です' });
-  watcher.runAll().catch((err) => console.error('[watcher] manual run failed:', err.message));
+  // 'pages': the six-hourly page check; 'daily': next editions (URL and web search) and tagging; neither: both
+  const what = req.body && req.body.what;
+  if (what != null && what !== 'pages' && what !== 'daily') return res.status(400).json({ error: 'what は pages か daily です' });
+  watcher.runNow(what).catch((err) => console.error('[watcher] manual run failed:', err.message));
   res.status(202).json({ started: true });
 });
 
