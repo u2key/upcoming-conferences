@@ -17,6 +17,8 @@ process.env.ADMIN_PASSWORD = 'toor';
 process.env.ADMIN_EMAIL = 'admin@test.local';
 process.env.SMTP_HOST = '';
 process.env.WATCH_DELAY_MS = '0';
+process.env.WATCH_AI_DELAY_MS = '0';
+process.env.WATCH_MAX_AI_CALLS = '3';
 process.env.UC_TEST_ALLOW_PRIVATE_FETCH = '1'; // the test sites run on localhost
 delete process.env.ANTHROPIC_API_KEY;
 delete process.env.ANTHROPIC_AUTH_TOKEN;
@@ -174,7 +176,7 @@ describe('suggestions', () => {
 
     // What went to the API
     const req = calls[0];
-    assert.equal(req.model, 'gemini-3.1-pro-preview');
+    assert.equal(req.model, 'gemini-3.8-flash');
     assert.equal(req.config.responseMimeType, 'application/json');
     const schema = req.config.responseJsonSchema.properties.conferences.items.properties;
     assert.deepEqual(schema.start_date, { type: ['string', 'null'], format: 'date' });
@@ -447,6 +449,39 @@ describe('suggestions', () => {
     assert.match(await said(quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier', '50')), /1日あたりの無料枠を使い切りました（gemini-3.1-pro、上限 50 回）/);
     assert.match(await said(quota('GenerateRequestsPerMinutePerProjectPerModel-FreeTier', '5', '23s')), /1分あたりの無料枠を使い切りました.*23s 後から再試行できます/);
     for (const n of [1, 2, 3]) pages.delete(`/quota${n}/`);
+    llm.setClientForTests(stub);
+  });
+
+  it('keeps the daily check within its AI budget, rotating through pages', async () => {
+    getDb().prepare('DELETE FROM page_checks').run();
+    for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {
+      if (c.website) await request('PUT', `/api/conferences/${c.id}`, { cookie: admin, body: { website: '' } });
+    }
+    const read = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          read.push(/Budget \d+/.exec(req.contents)[0]);
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"conferences":[]}' };
+        },
+      },
+    });
+    for (const n of [1, 2, 3, 4, 5]) {
+      pages.set(`/budget${n}/`, { body: `<p>Budget ${n} conference</p>` });
+      await add({ name: `Budget ${n} 2027`, startDate: '2027-09-01', website: `${base}/budget${n}/` });
+    }
+
+    const first = await watcher.runAll();
+    assert.equal(first.aiCalls, 3, 'WATCH_MAX_AI_CALLS is 3 in this test');
+    assert.equal(first.deferred, 2);
+    assert.equal(read.length, 3);
+
+    // Next run: the two left over first, then nothing more since the rest are unchanged
+    const second = await watcher.runAll();
+    assert.equal(second.aiCalls, 2);
+    assert.deepEqual(new Set(read).size, 5, 'every page read once over the two runs');
+    assert.equal((await watcher.runAll()).aiCalls, 0, 'unchanged pages cost nothing');
+    for (const n of [1, 2, 3, 4, 5]) pages.delete(`/budget${n}/`);
     llm.setClientForTests(stub);
   });
 

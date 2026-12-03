@@ -87,7 +87,7 @@ async function probeNextEditions({ robotsCache, report, pause }) {
       location: null,
     };
     let evidence = `${candidate} が見つかりました`;
-    if (llm.isEnabled() && !report.llmStopped) {
+    if (llm.isEnabled() && !report.llmStopped && (await useAiCall(report))) {
       try {
         const [first] = await llm.extractConferences({
           document: page.text,
@@ -132,9 +132,12 @@ async function checkPages({ robotsCache, report, pause }) {
   if (!llm.isEnabled()) return;
   const today = new Date().toISOString().slice(0, 10);
   const db = getDb();
+  // Pages read longest ago first, so a daily AI budget works through all of them over a few days
+  const lastRead = new Map(db.prepare('SELECT conference_id, checked_at FROM page_checks').all().map((r) => [r.conference_id, r.checked_at]));
   const targets = conferences
     .list({ includeHidden: false })
     .filter((c) => isHttp(c.website) && !(c.endDate && c.endDate.slice(0, 10) < today))
+    .sort((a, b) => (lastRead.get(a.id) || '').localeCompare(lastRead.get(b.id) || ''))
     .slice(0, config.watch.maxPages);
   for (const conf of targets) {
     // Out of quota: more calls only fail and use up what returns later; try again tomorrow
@@ -154,6 +157,11 @@ async function checkPages({ robotsCache, report, pause }) {
     const hash = crypto.createHash('sha256').update(page.text).digest('hex');
     const last = db.prepare('SELECT url, content_hash FROM page_checks WHERE conference_id = ?').get(conf.id);
     if (last && last.url === conf.website && last.content_hash === hash) continue; // unchanged: no need to ask
+    // Out of today's budget: leave it unrecorded, so it is read on a later day
+    if (!(await useAiCall(report))) {
+      report.deferred += 1;
+      continue;
+    }
 
     try {
       const target = {
@@ -185,11 +193,22 @@ async function checkPages({ robotsCache, report, pause }) {
   }
 }
 
+/**
+ * Take one AI call from this run's budget, waiting first so calls stay under
+ * a per-minute limit. False when the budget is spent.
+ */
+async function useAiCall(report) {
+  if (report.aiCalls >= config.watch.maxAiCalls) return false;
+  if (report.aiCalls > 0) await sleep(config.watch.aiDelayMs);
+  report.aiCalls += 1;
+  return true;
+}
+
 /** One full pass. Concurrent calls return null instead of running twice. */
 async function runAll() {
   if (running) return null;
   running = true;
-  const report = { probed: 0, checked: 0, read: 0, suggested: 0, llmStopped: false, errors: [] };
+  const report = { probed: 0, checked: 0, read: 0, suggested: 0, aiCalls: 0, deferred: 0, llmStopped: false, errors: [] };
   const robotsCache = new Map();
   const pause = () => sleep(config.watch.delayMs);
   try {

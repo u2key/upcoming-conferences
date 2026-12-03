@@ -37,7 +37,8 @@ module.exports = {
   llm: {
     // gemini | anthropic; empty picks whichever key is set, Gemini first
     provider: process.env.LLM_PROVIDER || '',
-    geminiModel: process.env.GEMINI_MODEL || 'gemini-3.1-pro-preview',
+    // Pro models aren't on the Gemini free tier; Flash is
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
     // v1beta serves preview models as well as every v1 model
     geminiApiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
     claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
@@ -49,6 +50,10 @@ module.exports = {
     hour: parseInt(process.env.WATCH_HOUR || '4', 10),
     maxPages: parseInt(process.env.WATCH_MAX_PAGES || '200', 10),
     delayMs: parseInt(process.env.WATCH_DELAY_MS || '2000', 10),
+    // The daily check's share of the AI quota (the Gemini free tier allows about 20 calls a day),
+    // and the wait between its calls (free tier: 5 a minute)
+    maxAiCalls: parseInt(process.env.WATCH_MAX_AI_CALLS || '5', 10),
+    aiDelayMs: parseInt(process.env.WATCH_AI_DELAY_MS || '15000', 10),
   },
   /** Operation logs older than this many days are purged. */
   logRetentionDays: 90,
