@@ -176,7 +176,7 @@ describe('suggestions', () => {
 
     // What went to the API
     const req = calls[0];
-    assert.equal(req.model, 'gemini-3.8-flash');
+    assert.equal(req.model, 'gemini-4-hydrogen');
     assert.equal(req.config.responseMimeType, 'application/json');
     const schema = req.config.responseJsonSchema.properties.conferences.items.properties;
     assert.deepEqual(schema.start_date, { type: ['string', 'null'], format: 'date' });
@@ -320,6 +320,15 @@ describe('suggestions', () => {
     }
   });
 
+  it('does not suggest the same venue written another way', async () => {
+    const conf = await add({ name: 'Venue Conf 2027', startDate: '2027-05-01', location: 'Las Vegas, NV' });
+    const suggest = require('../src/services/suggestions');
+    const propose = (location) => suggest.suggestFromProposal(proposal({ existing_id: conf.id, location }), { kind: 'text' });
+    assert.equal(propose('Las Vegas, NV, USA'), null);
+    assert.equal(propose('las vegas nv.'), null);
+    assert.ok(propose('Reno, NV'), 'a different city is a change');
+  });
+
   it('moves the year in a URL forward', () => {
     assert.equal(watcher.nextEditionUrl('https://conf2025.org/2025/cfp', 2025), 'https://conf2026.org/2026/cfp');
     assert.equal(watcher.nextEditionUrl('https://www.icml25.org/', 2025), 'https://www.icml26.org/');
@@ -447,7 +456,18 @@ describe('suggestions', () => {
     };
     assert.match(await said(quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier', '0')), /gemini-3.1-pro は無料枠では使えません（上限 0）/);
     assert.match(await said(quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier', '50')), /1日あたりの無料枠を使い切りました（gemini-3.1-pro、上限 50 回）/);
-    assert.match(await said(quota('GenerateRequestsPerMinutePerProjectPerModel-FreeTier', '5', '23s')), /1分あたりの無料枠を使い切りました.*23s 後から再試行できます/);
+    assert.match(await said(quota('GenerateRequestsPerMinutePerProjectPerModel-FreeTier', '5', '23s')), /1分あたりの無料枠を使い切りました.*23秒後から再試行できます/);
+    // As Google sent it: no quotaValue, the limit only in the message, a long wait
+    const real = Object.assign(
+      new Error(JSON.stringify({ error: { code: 429, message: 'You exceeded your current quota.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-3.1-pro, description: Generate content requests per day limit exceeded on Free Tier.', details: [
+        { '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ description: 'Generate content requests per day limit exceeded on Free Tier.', quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests', quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', quotaDimensions: { location: 'global', model: 'gemini-3.1-pro' } }] },
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '70855s' },
+      ] } })),
+      { status: 429 }
+    );
+    const message = await said(real);
+    assert.match(message, /gemini-3.1-pro は無料枠では使えません（上限 0）/);
+    assert.match(message, /約20時間後から再試行できます/);
     for (const n of [1, 2, 3]) pages.delete(`/quota${n}/`);
     llm.setClientForTests(stub);
   });
@@ -461,7 +481,7 @@ describe('suggestions', () => {
     pages.set('/model-check/', { body: '<p>Model check</p>' });
     await add({ name: 'Model Check 2027', startDate: '2027-09-01', website: `${base}/model-check/` });
     await watcher.runAll();
-    assert.equal(models[0], 'gemini-3.8-flash');
+    assert.equal(models[0], 'gemini-4-hydrogen');
     assert.ok(models.length > 1 && models.slice(1).every((m) => m === 'gemini-3.5-flash-lite'), JSON.stringify(models));
     pages.delete('/model-check/');
     llm.setClientForTests(stub);

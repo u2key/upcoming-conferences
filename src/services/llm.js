@@ -197,6 +197,15 @@ function apiMessage(err) {
   return text;
 }
 
+/** "70855s" -> "約19時間". */
+function readableDelay(delay) {
+  const seconds = parseFloat(delay);
+  if (!Number.isFinite(seconds)) return `${delay} `;
+  if (seconds >= 3600) return `約${Math.round(seconds / 3600)}時間`;
+  if (seconds >= 60) return `約${Math.round(seconds / 60)}分`;
+  return `${Math.ceil(seconds)}秒`;
+}
+
 /**
  * What a 429 is about, from the error's details: which quota (per minute or
  * per day, free tier or not), its limit, and how long to wait. Google's own
@@ -215,20 +224,22 @@ function quotaExplanation(err) {
     .filter((d) => /QuotaFailure$/.test(String(d['@type'])))
     .flatMap((d) => d.violations || [])[0];
   const retry = details.find((d) => /RetryInfo$/.test(String(d['@type'])));
+  // The limit is sometimes only in the message text: "limit: 0, model: gemini-3.1-pro"
+  const stated = /limit:\s*(\d+),\s*model:\s*([\w.-]+)/.exec(text);
   const parts = [];
   if (violation) {
     const id = String(violation.quotaId || violation.quotaMetric || '');
     const period = /PerDay/i.test(id) ? '1日あたり' : /PerMinute/i.test(id) ? '1分あたり' : '';
     const tier = /FreeTier|free_tier/i.test(id + (violation.quotaMetric || '')) ? '無料枠' : '利用枠';
-    const model = violation.quotaDimensions && violation.quotaDimensions.model;
-    const limit = violation.quotaValue;
+    const model = (violation.quotaDimensions && violation.quotaDimensions.model) || (stated && stated[2]);
+    const limit = violation.quotaValue ?? (stated && stated[1]);
     if (String(limit) === '0') {
       parts.push(`${model || 'このモデル'} は${tier}では使えません（上限 0）。GEMINI_MODEL を別のモデルにしてください`);
     } else {
       parts.push(`${period}の${tier}を使い切りました${model ? `（${model}` : '（'}${limit ? `、上限 ${limit} 回` : ''}）`);
     }
   }
-  if (retry && retry.retryDelay) parts.push(`${retry.retryDelay} 後から再試行できます`);
+  if (retry && retry.retryDelay) parts.push(`${readableDelay(retry.retryDelay)}後から再試行できます`);
   return parts.length ? parts.join('。') : null;
 }
 

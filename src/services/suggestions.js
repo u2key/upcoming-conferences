@@ -72,11 +72,25 @@ function sanitize(proposal) {
 
 const sameValue = (a, b) => (Array.isArray(a) || Array.isArray(b) ? (a || []).join(',') === (b || []).join(',') : (a || '') === (b || ''));
 
+/**
+ * Venues are written many ways: "Las Vegas, NV" and "Las Vegas, NV, USA" are
+ * the same place. Treat one containing the other, ignoring case, spacing and
+ * punctuation, as no change.
+ */
+const squash = (text) => String(text || '').toLowerCase().replace(/[\s.,、。・;:()（）\-]/g, '');
+function sameLocation(a, b) {
+  const x = squash(a);
+  const y = squash(b);
+  return !!x && !!y && (x.includes(y) || y.includes(x));
+}
+
 /** Fields of `fields` that differ from the conference, limited to what this kind may change. */
 function changesFor(current, fields, kind) {
   const changes = {};
   for (const key of UPDATE_FIELDS[kind] || UPDATE_FIELDS.text) {
-    if (fields[key] !== undefined && !sameValue(fields[key], current[key])) changes[key] = fields[key];
+    if (fields[key] === undefined || sameValue(fields[key], current[key])) continue;
+    if (key === 'location' && sameLocation(fields[key], current[key])) continue;
+    changes[key] = fields[key];
   }
   return changes;
 }

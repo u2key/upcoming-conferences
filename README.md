@@ -68,7 +68,7 @@ SMTP / メール関連
 
 更新の提案（AIによる読み取り・サイトの確認）
 - GEMINI_API_KEY=（文章の読み取りとサイトの変更確認に必要。未設定ならその2つは無効で、次回URLの確認だけ動く）
-- GEMINI_MODEL=gemini-3.8-flash（文章の読み取りに使うモデル。無料枠で使えるもの。Pro 系はキーのプロジェクトに Cloud Billing が必要。使えるモデルと残りの回数は https://ai.dev/rate-limit で確認できる）
+- GEMINI_MODEL=gemini-4-hydrogen（文章の読み取りに使うモデル。無料枠で使えるもの。混み合って使えないときは gemini-3.8-flash も同じ枠で使える。Pro 系はキーのプロジェクトに Cloud Billing が必要。使えるモデルと残りの回数は https://ai.dev/rate-limit で確認できる）
 - GEMINI_WATCH_MODEL=gemini-3.5-flash-lite（毎日のサイト確認に使うモデル。無料枠はモデルごとなので、枠の大きい Flash-Lite を分けて使い、手動の読み取りの枠を残す）
 - GEMINI_API_VERSION=v1beta（プレビュー版のモデルは v1beta にのみある。使えるモデルの一覧: `curl -H "x-goog-api-key: キー" https://generativelanguage.googleapis.com/v1beta/models`）
 - Claude を使う場合: ANTHROPIC_API_KEY=、CLAUDE_MODEL=claude-opus-5-5、LLM_EFFORT=medium（両方のキーがあるときは LLM_PROVIDER=gemini|anthropic で選択）

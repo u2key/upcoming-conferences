@@ -37,8 +37,8 @@ module.exports = {
   llm: {
     // gemini | anthropic; empty picks whichever key is set, Gemini first
     provider: process.env.LLM_PROVIDER || '',
-    // Pro models aren't on the Gemini free tier; Flash is
-    geminiModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+    // Pro models aren't on the Gemini free tier. Hydrogen is, and read test CFPs correctly
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
     // The daily check: a Flash-Lite model has a far larger free quota (about 500 calls a day)
     geminiWatchModel: process.env.GEMINI_WATCH_MODEL || 'gemini-3.5-flash-lite',
     // v1beta serves preview models as well as every v1 model
