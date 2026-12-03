@@ -1,81 +1,94 @@
 'use strict';
 
 /**
- * Reading conference information out of free text (emails, web pages) with
- * Claude. The text is untrusted: the model only returns data in a fixed JSON
- * shape, every value is validated again by the caller, and nothing changes
- * until a person accepts it as a suggestion.
+ * Reading conference information out of free text (emails, web pages) with an
+ * AI model: Gemini (GEMINI_API_KEY) or Claude (ANTHROPIC_API_KEY). The text is
+ * untrusted: the model only returns data in a fixed JSON shape, every value is
+ * validated again by the caller, and nothing changes until a person accepts it.
  */
 
-const Anthropic = require('@anthropic-ai/sdk').default;
 const config = require('../config');
 
-// Server-side fallback on a safety decline is available for these models only
-const FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5']);
+let testStub = null;
 
-let client = null;
-let testClient = null;
+/** Tests replace the API with a stub for the given provider. */
+function setClientForTests(stub, provider = 'gemini') {
+  testStub = stub ? { stub, provider } : null;
+}
 
-/** Tests replace the API with a stub; the live client needs a key in the environment. */
-function setClientForTests(stub) {
-  testClient = stub;
+/** The provider in use: LLM_PROVIDER if set, else whichever key is present, Gemini first. */
+function provider() {
+  if (testStub) return testStub.provider;
+  if (config.llm.provider) return config.llm.provider;
+  if (process.env.GEMINI_API_KEY) return 'gemini';
+  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN) return 'anthropic';
+  return null;
 }
 
 function isEnabled() {
-  return !!testClient || !!(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
+  const p = provider();
+  if (testStub) return true;
+  if (p === 'gemini') return !!process.env.GEMINI_API_KEY;
+  if (p === 'anthropic') return !!(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
+  return false;
 }
 
-function getClient() {
-  if (testClient) return testClient;
-  if (!client) client = new Anthropic();
-  return client;
+/** Name shown to people, so they know where pasted text goes. */
+function providerLabel() {
+  return { gemini: 'Google Gemini', anthropic: 'Anthropic Claude' }[provider()] || null;
 }
 
-const nullable = (schema) => ({ anyOf: [schema, { type: 'null' }] });
-const DATE = nullable({ type: 'string', format: 'date' });
-const TEXT = nullable({ type: 'string' });
+const FIELDS = [
+  'existing_id',
+  'name',
+  'type',
+  'application_deadline',
+  'abstract_deadline',
+  'manuscript_deadline',
+  'start_date',
+  'end_date',
+  'location',
+  'website',
+  'tag',
+  'areas',
+  'evidence',
+];
 
-const CONFERENCE_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: [
-    'existing_id',
-    'name',
-    'type',
-    'application_deadline',
-    'abstract_deadline',
-    'manuscript_deadline',
-    'start_date',
-    'end_date',
-    'location',
-    'website',
-    'tag',
-    'areas',
-    'evidence',
-  ],
-  properties: {
-    existing_id: nullable({ type: 'integer' }),
-    name: { type: 'string' },
-    type: nullable({ type: 'string', enum: ['domestic', 'international'] }),
-    application_deadline: DATE,
-    abstract_deadline: DATE,
-    manuscript_deadline: DATE,
-    start_date: DATE,
-    end_date: DATE,
-    location: TEXT,
-    website: TEXT,
-    tag: TEXT,
-    areas: { type: 'array', items: { type: 'string' } },
-    evidence: { type: 'string' },
-  },
-};
-
-const OUTPUT_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['conferences'],
-  properties: { conferences: { type: 'array', items: CONFERENCE_SCHEMA } },
-};
+/**
+ * The output schema. Providers write "may be null" differently: Claude's
+ * structured outputs use anyOf, Gemini's JSON Schema subset uses a type array.
+ */
+function outputSchema(style) {
+  const nullable = (type, extra = {}) =>
+    style === 'gemini' ? { type: [type, 'null'], ...extra } : { anyOf: [{ type, ...extra }, { type: 'null' }] };
+  const date = nullable('string', { format: 'date' });
+  const conference = {
+    type: 'object',
+    additionalProperties: false,
+    required: FIELDS,
+    properties: {
+      existing_id: nullable('integer'),
+      name: { type: 'string' },
+      type: nullable('string', { enum: style === 'gemini' ? ['domestic', 'international', null] : ['domestic', 'international'] }),
+      application_deadline: date,
+      abstract_deadline: date,
+      manuscript_deadline: date,
+      start_date: date,
+      end_date: date,
+      location: nullable('string'),
+      website: nullable('string'),
+      tag: nullable('string'),
+      areas: { type: 'array', items: { type: 'string' } },
+      evidence: { type: 'string' },
+    },
+  };
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['conferences'],
+    properties: { conferences: { type: 'array', items: conference } },
+  };
+}
 
 const SYSTEM_PROMPT = `You extract academic conference information for a deadline tracker used by a research lab.
 
@@ -89,6 +102,7 @@ Report only what the document states. Use null for anything it does not state, a
 - existing_id: the id of the record in the known list when the document is about that same edition (same series, same year). For a new edition of a known series, use null and set tag to the series' tag.
 - areas: research areas only when the document states them or the conference's scope makes them plain; otherwise an empty list.
 - evidence: a short quote from the document, under 200 characters, that supports the dates you report.
+- Personal details in the document have been replaced with placeholders such as [メールアドレス]; ignore them.
 - Return an empty list when the document holds no conference information.`;
 
 function failure(message, status) {
@@ -101,6 +115,86 @@ function failure(message, status) {
 const fence = (text) => String(text).replace(/<\/?\s*document/gi, (m) => m.replace(/document/i, 'd0cument'));
 
 /**
+ * Remove contact details before text leaves the server. Conference facts don't
+ * need them, and a free API tier may keep what it is sent. Phone numbers are
+ * removed only after a label, since a bare digit pattern can't be told from a date.
+ */
+function redactPersonalInfo(text) {
+  return String(text)
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[メールアドレス]')
+    .replace(/((?:tel|phone|fax|mobile|電話|携帯|ファックス|ＴＥＬ|ＦＡＸ)\s*(?:番号)?\s*[:：.]?\s*)[+＋(（]?[\d０-９][\d０-９\s()（）+.-]{6,}[\d０-９]/gi, '$1[電話番号]');
+}
+
+async function callGemini(stub, system, user) {
+  let response;
+  try {
+    let client = stub;
+    if (!client) {
+      const { GoogleGenAI } = require('@google/genai');
+      client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    }
+    response = await client.models.generateContent({
+      model: config.llm.geminiModel,
+      contents: user,
+      config: {
+        systemInstruction: system,
+        responseMimeType: 'application/json',
+        responseJsonSchema: outputSchema('gemini'),
+        maxOutputTokens: 16384,
+      },
+    });
+  } catch (err) {
+    const status = err && typeof err.status === 'number' ? err.status : null;
+    if (status === 401 || status === 403) throw failure('AIの設定（APIキー）を確認してください', 503);
+    if (status === 429) throw failure('AIの利用上限に達しました。しばらくしてから試してください', 503);
+    if (status === 404) throw failure(`AIのモデル（${config.llm.geminiModel}）が見つかりません。GEMINI_MODEL を確認してください`, 503);
+    if (status) throw failure(`AIの呼び出しに失敗しました（${status}）`, 502);
+    throw failure('AIに接続できませんでした', 502);
+  }
+  if (response.promptFeedback && response.promptFeedback.blockReason) throw failure('AIがこの文章の読み取りを断りました', 422);
+  const finish = response.candidates && response.candidates[0] && response.candidates[0].finishReason;
+  if (finish === 'MAX_TOKENS') throw failure('文章が長すぎて読み取りきれませんでした', 422);
+  if (finish && finish !== 'STOP') throw failure('AIがこの文章の読み取りを断りました', 422);
+  return response.text || '';
+}
+
+// Server-side fallback on a safety decline is available for these Claude models only
+const FALLBACK_MODELS = new Set(['claude-opus-5-5', 'claude-opus-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5']);
+
+async function callClaude(stub, system, user) {
+  const Anthropic = require('@anthropic-ai/sdk').default;
+  const request = {
+    model: config.llm.claudeModel,
+    max_tokens: 16000,
+    output_config: { effort: config.llm.effort, format: { type: 'json_schema', schema: outputSchema('claude') } },
+    system,
+    messages: [{ role: 'user', content: user }],
+  };
+  if (FALLBACK_MODELS.has(config.llm.claudeModel)) {
+    request.betas = ['server-side-fallback-2026-07-01'];
+    request.fallbacks = 'default';
+  }
+  let response;
+  try {
+    response = await (stub || new Anthropic()).beta.messages.create(request);
+  } catch (err) {
+    if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
+      throw failure('AIの設定（APIキー）を確認してください', 503);
+    }
+    if (err instanceof Anthropic.RateLimitError) throw failure('AIが混み合っています。しばらくしてから試してください', 503);
+    if (err instanceof Anthropic.APIConnectionError) throw failure('AIに接続できませんでした', 502);
+    if (err instanceof Anthropic.APIError) throw failure(`AIの呼び出しに失敗しました（${err.status ?? 'エラー'}）`, 502);
+    throw err;
+  }
+  if (response.stop_reason === 'refusal') throw failure('AIがこの文章の読み取りを断りました', 422);
+  if (response.stop_reason === 'max_tokens') throw failure('文章が長すぎて読み取りきれませんでした', 422);
+  return response.content
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('');
+}
+
+/**
  * Extract conferences from a document.
  * @param {{ document: string, known: object[], target?: object }} input
  *   known: compact records the model may match against; target: the record a
@@ -108,7 +202,7 @@ const fence = (text) => String(text).replace(/<\/?\s*document/gi, (m) => m.repla
  * @returns {Promise<object[]>} raw proposals, to be validated by the caller
  */
 async function extractConferences({ document, known = [], target = null }) {
-  if (!isEnabled()) throw failure('AIによる読み取りが設定されていません（ANTHROPIC_API_KEY）', 503);
+  if (!isEnabled()) throw failure('AIによる読み取りが設定されていません（GEMINI_API_KEY）', 503);
   const today = new Date().toISOString().slice(0, 10);
   const reference = [
     `Today's date: ${today}`,
@@ -119,38 +213,10 @@ async function extractConferences({ document, known = [], target = null }) {
   ]
     .filter(Boolean)
     .join('\n');
+  const user = `${reference}\n\n<document>\n${fence(redactPersonalInfo(document))}\n</document>`;
+  const stub = testStub ? testStub.stub : null;
+  const text = provider() === 'anthropic' ? await callClaude(stub, SYSTEM_PROMPT, user) : await callGemini(stub, SYSTEM_PROMPT, user);
 
-  const request = {
-    model: config.llm.model,
-    max_tokens: 16000,
-    output_config: { effort: config.llm.effort, format: { type: 'json_schema', schema: OUTPUT_SCHEMA } },
-    system: SYSTEM_PROMPT,
-    messages: [{ role: 'user', content: `${reference}\n\n<document>\n${fence(document)}\n</document>` }],
-  };
-  if (FALLBACK_MODELS.has(config.llm.model)) {
-    request.betas = ['server-side-fallback-2026-07-01'];
-    request.fallbacks = 'default';
-  }
-
-  let response;
-  try {
-    response = await getClient().beta.messages.create(request);
-  } catch (err) {
-    if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
-      throw failure('AIの設定（APIキー）を確認してください', 503);
-    }
-    if (err instanceof Anthropic.RateLimitError) throw failure('AIが混み合っています。しばらくしてから試してください', 503);
-    if (err instanceof Anthropic.APIConnectionError) throw failure('AIに接続できませんでした', 502);
-    if (err instanceof Anthropic.APIError) throw failure(`AIの呼び出しに失敗しました（${err.status ?? 'エラー'}）`, 502);
-    throw err;
-  }
-
-  if (response.stop_reason === 'refusal') throw failure('AIがこの文章の読み取りを断りました', 422);
-  if (response.stop_reason === 'max_tokens') throw failure('文章が長すぎて読み取りきれませんでした', 422);
-  const text = response.content
-    .filter((block) => block.type === 'text')
-    .map((block) => block.text)
-    .join('');
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -160,4 +226,13 @@ async function extractConferences({ document, known = [], target = null }) {
   return Array.isArray(parsed && parsed.conferences) ? parsed.conferences : [];
 }
 
-module.exports = { isEnabled, extractConferences, setClientForTests, SYSTEM_PROMPT };
+module.exports = {
+  isEnabled,
+  provider,
+  providerLabel,
+  extractConferences,
+  redactPersonalInfo,
+  outputSchema,
+  setClientForTests,
+  SYSTEM_PROMPT,
+};

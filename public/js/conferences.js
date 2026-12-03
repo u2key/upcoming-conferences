@@ -822,10 +822,9 @@ async function loadSuggestions() {
   const read = document.getElementById('btn-suggest-read');
   const text = document.getElementById('suggest-text');
   read.disabled = text.disabled = !suggestionState.llmEnabled;
-  if (!suggestionState.llmEnabled) {
-    document.getElementById('suggest-llm-hint').textContent =
-      '文章からの読み取りは、サーバーにAIのAPIキーが設定されると使えます。サイトの確認による提案は届きます。';
-  }
+  document.getElementById('suggest-llm-hint').textContent = suggestionState.llmEnabled
+    ? `貼り付けた文章はAI（${suggestionState.llmProvider}）に送られて読み取られます。メールアドレスと電話番号は送る前に伏せます。読み取った内容は提案として下に並び、確認してから反映します。`
+    : '文章からの読み取りは、サーバーにAIのAPIキーが設定されると使えます。サイトの確認による提案は届きます。';
   const run = suggestionState.lastRun;
   document.getElementById('watch-status').textContent = suggestionState.watching
     ? 'サイトを確認中です…'

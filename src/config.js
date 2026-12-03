@@ -33,9 +33,12 @@ module.exports = {
     timeZone: process.env.NOTIFICATION_TIMEZONE || 'Asia/Tokyo',
     hour: parseInt(process.env.NOTIFICATION_HOUR || '9', 10),
   },
-  /** Reading conference information from text with Claude. Off without an API key. */
+  /** Reading conference information from text with an AI model. Off without an API key. */
   llm: {
-    model: process.env.LLM_MODEL || 'claude-opus-5-5',
+    // gemini | anthropic; empty picks whichever key is set, Gemini first
+    provider: process.env.LLM_PROVIDER || '',
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-3.1-pro-preview',
+    claudeModel: process.env.CLAUDE_MODEL || process.env.LLM_MODEL || 'claude-opus-5-5',
     effort: process.env.LLM_EFFORT || 'medium',
   },
   /** Daily check of conference websites for next editions and changes. */

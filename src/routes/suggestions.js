@@ -43,6 +43,7 @@ router.get('/', (_req, res) => {
     res.set('Cache-Control', 'private, no-store');
     res.json({
       llmEnabled: llm.isEnabled(),
+      llmProvider: llm.isEnabled() ? llm.providerLabel() : null,
       watching: watcher.isRunning(),
       lastRun: watcher.lastRun(),
       suggestions: suggestions.listPending(),
@@ -55,7 +56,7 @@ router.get('/', (_req, res) => {
 /** POST /api/suggestions/from-text — body: { text } (an email, a page, a note) */
 router.post('/from-text', async (req, res) => {
   try {
-    if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（ANTHROPIC_API_KEY）' });
+    if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（GEMINI_API_KEY）' });
     if (!allowTextRead(req.user.id)) {
       return res.status(429).json({ error: `読み取りは1時間に${TEXT_READS_PER_HOUR}回までです` });
     }

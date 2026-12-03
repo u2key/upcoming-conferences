@@ -20,6 +20,8 @@ process.env.WATCH_DELAY_MS = '0';
 process.env.UC_TEST_ALLOW_PRIVATE_FETCH = '1'; // the test sites run on localhost
 delete process.env.ANTHROPIC_API_KEY;
 delete process.env.ANTHROPIC_AUTH_TOKEN;
+delete process.env.GEMINI_API_KEY;
+delete process.env.LLM_PROVIDER;
 
 const { server } = require('../src/server');
 const llm = require('../src/services/llm');
@@ -60,21 +62,32 @@ function request(method, urlPath, { body, cookie } = {}) {
   });
 }
 
-/** A stand-in for the Claude API that records requests and replies as told. */
+/** Stand-ins for the Gemini and Claude APIs that record requests and reply as told. */
 const calls = [];
 let reply = () => ({ conferences: [] });
 const stub = {
+  models: {
+    generateContent: async (req) => {
+      calls.push(req);
+      const r = reply(req);
+      if (r && r.finishReason) return { candidates: [{ finishReason: r.finishReason }], text: '' };
+      return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify(r) };
+    },
+  },
+};
+const claudeStub = {
   beta: {
     messages: {
       create: async (req) => {
         calls.push(req);
         const r = reply(req);
-        if (r && r.stop_reason) return { stop_reason: r.stop_reason, content: [] };
         return { stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(r) }] };
       },
     },
   },
 };
+/** The prompt text of a recorded request, whichever API it went to. */
+const contentOf = (req) => (req.contents !== undefined ? req.contents : req.messages[0].content);
 const proposal = (fields) => ({
   existing_id: null,
   name: 'X',
@@ -161,17 +174,16 @@ describe('suggestions', () => {
 
     // What went to the API
     const req = calls[0];
-    assert.equal(req.model, 'claude-opus-5-5');
-    assert.equal(req.fallbacks, 'default');
-    assert.deepEqual(req.betas, ['server-side-fallback-2026-07-01']);
-    assert.equal(req.output_config.format.type, 'json_schema');
-    assert.equal(req.output_config.effort, 'medium');
-    assert.equal(req.thinking, undefined);
-    const content = req.messages[0].content;
+    assert.equal(req.model, 'gemini-3.1-pro-preview');
+    assert.equal(req.config.responseMimeType, 'application/json');
+    const schema = req.config.responseJsonSchema.properties.conferences.items.properties;
+    assert.deepEqual(schema.start_date, { type: ['string', 'null'], format: 'date' });
+    assert.ok(!JSON.stringify(req.config.responseJsonSchema).includes('anyOf'), 'Gemini schema avoids anyOf');
+    assert.match(req.config.systemInstruction, /untrusted/);
+    const content = req.contents;
     assert.match(content, /<document>\n[\s\S]*\n<\/document>$/);
     assert.equal(content.match(/<\/document>/g).length, 1, 'the document cannot close its own tag');
     assert.match(content, /KnownConf 2027/);
-    assert.match(req.system, /untrusted/);
 
     const list = await pending();
     const update = list.find((s) => s.conferenceId === known.id);
@@ -214,7 +226,7 @@ describe('suggestions', () => {
 
     assert.equal((await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: '  ' } })).status, 400);
     assert.equal((await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'x'.repeat(30001) } })).status, 400);
-    reply = () => ({ stop_reason: 'refusal' });
+    reply = () => ({ finishReason: 'SAFETY' });
     const refused = await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'b' } });
     assert.equal(refused.status, 422);
     assert.equal((await pending()).length, 0);
@@ -227,6 +239,31 @@ describe('suggestions', () => {
     const editor = (await request('POST', '/api/auth/login', { body: { username: 'ed', password: 'password1' } })).cookie;
     assert.equal((await request('GET', '/api/suggestions', { cookie: editor })).status, 200);
     assert.equal((await request('POST', '/api/suggestions/check', { cookie: editor })).status, 403);
+  });
+
+  it('removes contact details before sending, and can use Claude instead', async () => {
+    reply = () => ({ conferences: [] });
+    await request('POST', '/api/suggestions/from-text', {
+      cookie: admin,
+      body: { text: 'Contact: chair@conf.example\nTel: +81-3-1234-5678\nDeadline 05-12-2027' },
+    });
+    const sent = contentOf(calls[0]);
+    assert.ok(!sent.includes('chair@conf.example') && !sent.includes('1234-5678'), sent);
+    assert.ok(sent.includes('[メールアドレス]') && sent.includes('Deadline 05-12-2027'));
+
+    llm.setClientForTests(claudeStub, 'anthropic');
+    calls.length = 0;
+    await request('POST', '/api/suggestions/from-text', { cookie: admin, body: { text: 'Claude please' } });
+    assert.equal(calls[0].model, 'claude-opus-5-5');
+    assert.equal(calls[0].fallbacks, 'default');
+    assert.deepEqual(calls[0].betas, ['server-side-fallback-2026-07-01']);
+    assert.equal(calls[0].output_config.format.type, 'json_schema');
+    assert.ok(JSON.stringify(calls[0].output_config.format.schema).includes('anyOf'));
+    assert.match(calls[0].system, /untrusted/);
+    const label = (await request('GET', '/api/suggestions', { cookie: admin })).json.llmProvider;
+    assert.equal(label, 'Anthropic Claude');
+    llm.setClientForTests(stub);
+    assert.equal((await request('GET', '/api/suggestions', { cookie: admin })).json.llmProvider, 'Google Gemini');
   });
 
   it('moves the year in a URL forward', () => {
@@ -265,14 +302,14 @@ describe('suggestions', () => {
     const conf = await add({ name: 'Watched 2027', startDate: '2027-07-01', abstractDeadline: '2027-02-01', website: `${base}/watched/` });
     pages.set('/watched/', { body: '<p>Abstract deadline: February 15, 2027</p>' });
     reply = (req) => {
-      const target = JSON.parse(/existing_id \d+ \(JSON\): (.*)/.exec(req.messages[0].content)[1]);
+      const target = JSON.parse(/existing_id \d+ \(JSON\): (.*)/.exec(contentOf(req))[1]);
       return target.id === conf.id
         ? { conferences: [proposal({ existing_id: conf.id, name: 'Watched 2027', abstract_deadline: '2027-02-15', website: 'https://elsewhere.example/' })] }
         : { conferences: [] };
     };
 
     await watcher.runAll();
-    const asked = calls.filter((c) => c.messages[0].content.includes('Watched 2027')).length;
+    const asked = calls.filter((c) => contentOf(c).includes('Watched 2027')).length;
     assert.equal(asked, 1);
     const update = (await pending()).find((s) => s.conferenceId === conf.id);
     assert.deepEqual(update.fields, { abstractDeadline: '2027-02-15' }, 'a page update never changes the website');
@@ -280,12 +317,12 @@ describe('suggestions', () => {
     // Unchanged page: the model isn't asked again
     calls.length = 0;
     await watcher.runAll();
-    assert.equal(calls.filter((c) => c.messages[0].content.includes('Watched 2027')).length, 0);
+    assert.equal(calls.filter((c) => contentOf(c).includes('Watched 2027')).length, 0);
 
     // Changed page: asked again; the same suggestion isn't stored twice
     pages.set('/watched/', { body: '<p>Abstract deadline: February 15, 2027 (final)</p>' });
     await watcher.runAll();
-    assert.equal(calls.filter((c) => c.messages[0].content.includes('Watched 2027')).length, 1);
+    assert.equal(calls.filter((c) => contentOf(c).includes('Watched 2027')).length, 1);
     assert.equal((await pending()).filter((s) => s.conferenceId === conf.id).length, 1);
   });
 
