@@ -19,6 +19,10 @@ process.env.SMTP_HOST = '';
 process.env.WATCH_DELAY_MS = '0';
 process.env.WATCH_AI_DELAY_MS = '0';
 process.env.WATCH_MAX_AI_CALLS = '3';
+// Most tests check the limits that can be turned on; one checks that by default every run does everything
+process.env.WATCH_SKIP_UNCHANGED = 'true';
+process.env.WATCH_SEARCH_AGAIN_DAYS = '14';
+process.env.WATCH_MAX_SEARCHES = '10';
 process.env.LLM_READS_PER_HOUR = '1000';
 process.env.UC_TEST_ALLOW_PRIVATE_FETCH = '1'; // the test sites run on localhost
 delete process.env.ANTHROPIC_API_KEY;
@@ -1160,8 +1164,7 @@ describe('suggestions', () => {
     cfg.maxAiCalls = 500;
     cfg.maxSearches = 3;
     try {
-      const waiting = new Set(require('../src/services/suggestions').listPending().filter((s) => s.kind === 'next_url').map((s) => s.fields.tag));
-      const due = all.filter((t) => !waiting.has(t)); // a next edition waiting for review needs no search
+      const due = all;
       const runs = Math.ceil(due.length / 3);
       for (let i = 0; i < runs; i += 1) {
         await watcher.runNow('daily');
@@ -1173,6 +1176,41 @@ describe('suggestions', () => {
     } finally {
       cfg.maxAiCalls = 3;
       cfg.maxSearches = 10;
+      llm.setClientForTests(stub);
+    }
+  });
+
+  it('by default reads every page and searches for every series on every run', async () => {
+    const cfg = require('../src/config').watch;
+    const saved = { ...cfg };
+    getDb().prepare('DELETE FROM page_checks').run();
+    for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {
+      if (c.website && !c.website.includes('/always/')) await request('PUT', `/api/conferences/${c.id}`, { cookie: admin, body: { website: '' } });
+    }
+    pages.set('/always/', { body: '<p>Always 2027: deadline March 3, 2027</p>' });
+    await add({ name: 'Always 2027', startDate: '2027-09-01', website: `${base}/always/` });
+    let pageReads = 0;
+    let searches = 0;
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (req.config.tools) searches += 1;
+          else if (/extract academic conference/.test(req.config.systemInstruction) && /Always 2027/.test(req.contents)) pageReads += 1;
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"found":false,"series_areas":[],"conference_tags":[],"conferences":[]}' };
+        },
+      },
+    });
+    // The defaults: no limits, nothing skipped
+    Object.assign(cfg, { maxAiCalls: Infinity, maxSearches: Infinity, searchAgainDays: 0, skipUnchanged: false });
+    try {
+      const series = require('../src/services/conferences').listMissingTags().length;
+      await watcher.runAll();
+      await watcher.runAll();
+      assert.equal(pageReads, 2, 'the unchanged page is read by the AI again');
+      assert.equal(searches, 2 * series, 'every series searched on both runs');
+    } finally {
+      Object.assign(cfg, saved);
+      pages.delete('/always/');
       llm.setClientForTests(stub);
     }
   });

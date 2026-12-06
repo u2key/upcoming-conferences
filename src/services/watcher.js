@@ -234,7 +234,7 @@ async function checkRewrittenSite({ conf, latestId, tag, year, robotsCache, repo
   if (!page.text) return;
   const hash = crypto.createHash('sha256').update(page.text).digest('hex');
   const last = db.prepare('SELECT url, content_hash FROM page_checks WHERE conference_id = ?').get(latestId);
-  if (last && last.url === conf.website && last.content_hash === hash) return; // nothing new since last time
+  if (config.watch.skipUnchanged && last && last.url === conf.website && last.content_hash === hash) return; // nothing new since last time
   const remember = () =>
     db.prepare(
       `INSERT INTO page_checks (conference_id, url, content_hash, checked_at) VALUES (?, ?, ?, datetime('now'))
@@ -251,7 +251,6 @@ async function checkRewrittenSite({ conf, latestId, tag, year, robotsCache, repo
   if (!report.llmStopped || before) remember();
 }
 
-const SEARCH_AGAIN_DAYS = 14;
 const squash = (text) => String(text || '').toLowerCase().replace(/[\s\u3000]+/g, ' ');
 const withoutYears = (name) => String(name || '').replace(/(?<!\d)(19|20)\d{2}(?!\d)|'\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -268,8 +267,9 @@ function namesEdition(text, conf, tag, year) {
 
 /**
  * Ask the AI to search the web for the next edition of each series still
- * missing one, for when its URL changed beyond moving the year. A series is
- * asked again only after SEARCH_AGAIN_DAYS, and an answer becomes a suggestion
+ * missing one, for when its URL changed beyond moving the year. Every series
+ * is searched every run unless WATCH_SEARCH_AGAIN_DAYS sets a wait or
+ * WATCH_MAX_SEARCHES a limit, and an answer becomes a suggestion
  * only once its page, opened here, names the series and the new year.
  */
 async function searchNextEditions({ robotsCache, report, pause, manual = false }) {
@@ -277,19 +277,12 @@ async function searchNextEditions({ robotsCache, report, pause, manual = false }
   const db = getDb();
   const all = conferences.list({ includeHidden: true });
   const knownSites = new Set(all.map((c) => c.website).filter(Boolean));
-  // An admin's manual run searches again at once; the daily one waits SEARCH_AGAIN_DAYS
+  // Every series every run, unless WATCH_SEARCH_AGAIN_DAYS asks for a wait; an admin's manual run never waits
+  const againDays = config.watch.searchAgainDays;
   const recentlyAsked = new Set(
-    manual
+    manual || !againDays
       ? []
-      : db.prepare(`SELECT key FROM tagging_asked WHERE key LIKE 'search:%' AND asked_at >= datetime('now', ?)`).all(`-${SEARCH_AGAIN_DAYS} days`).map((r) => r.key)
-  );
-  // A series that already has a next edition waiting for review needs no search
-  const pendingTags = new Set(
-    db
-      .prepare(`SELECT payload FROM suggestions WHERE kind = 'next_url' AND status = 'pending'`)
-      .all()
-      .map((r) => (JSON.parse(r.payload).fields || {}).tag)
-      .filter(Boolean)
+      : db.prepare(`SELECT key FROM tagging_asked WHERE key LIKE 'search:%' AND asked_at >= datetime('now', ?)`).all(`-${againDays} days`).map((r) => r.key)
   );
   // Never searched first, then the longest ago, so repeated runs (manual ones too) work through every series
   const lastAsked = new Map(
@@ -297,7 +290,7 @@ async function searchNextEditions({ robotsCache, report, pause, manual = false }
   );
   const missing = conferences
     .listMissingTags()
-    .filter(({ tag, latest }) => !recentlyAsked.has(`search:${tag}`) && !pendingTags.has(tag) && yearOf(conferences.toPublic(latest)))
+    .filter(({ tag, latest }) => !recentlyAsked.has(`search:${tag}`) && yearOf(conferences.toPublic(latest)))
     .sort((a, b) => (lastAsked.get(a.tag) || '').localeCompare(lastAsked.get(b.tag) || ''))
     .slice(0, config.watch.maxSearches);
 
@@ -379,7 +372,7 @@ async function checkPages({ robotsCache, report, pause }) {
 
     const hash = crypto.createHash('sha256').update(page.text).digest('hex');
     const last = db.prepare('SELECT url, content_hash FROM page_checks WHERE conference_id = ?').get(conf.id);
-    if (last && last.url === conf.website && last.content_hash === hash) continue; // unchanged: no need to ask
+    if (config.watch.skipUnchanged && last && last.url === conf.website && last.content_hash === hash) continue; // unchanged: no need to ask
     // Out of today's budget: leave it unrecorded, so it is read on a later day
     if (!(await useAiCall(report))) {
       report.deferred += 1;

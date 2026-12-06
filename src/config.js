@@ -6,6 +6,12 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const rootDir = path.join(__dirname, '..');
 
 /** A comma-separated list of model names; an empty setting means no fallback. */
+/** A positive count from the environment, or no limit (Infinity) when unset or 0. */
+function limit(value) {
+  const n = parseInt(value || '0', 10);
+  return n > 0 ? n : Infinity;
+}
+
 function modelList(value, fallback) {
   return (value === undefined ? fallback : value)
     .split(',')
@@ -66,14 +72,18 @@ module.exports = {
     hour: parseInt(process.env.WATCH_HOUR || '4', 10),
     // conference pages (and the CFP pages they link to): every this many hours
     intervalHours: Math.min(24, Math.max(1, parseInt(process.env.WATCH_INTERVAL_HOURS || '6', 10))),
-    maxPages: parseInt(process.env.WATCH_MAX_PAGES || '200', 10),
+    // Every run reads every page and searches for every series. These can bring limits back:
+    // pages read in a run (0: all)
+    maxPages: limit(process.env.WATCH_MAX_PAGES),
     delayMs: parseInt(process.env.WATCH_DELAY_MS || '2000', 10),
-    // AI calls the daily check may make, and the wait between them. Sized for the
-    // watch model's free tier (Flash-Lite: about 500 a day, 15 a minute)
-    maxAiCalls: parseInt(process.env.WATCH_MAX_AI_CALLS || '50', 10),
+    // AI calls in a run (0: no limit), and the wait between them, which keeps under 15 a minute
+    maxAiCalls: limit(process.env.WATCH_MAX_AI_CALLS),
     aiDelayMs: parseInt(process.env.WATCH_AI_DELAY_MS || '5000', 10),
-    // series the daily check asks the AI to search the web for (Gemini only); each is asked again after 14 days
-    maxSearches: parseInt(process.env.WATCH_MAX_SEARCHES || '10', 10),
+    // series searched on the web in a run (0: all), and days before a series is searched again (0: every run)
+    maxSearches: limit(process.env.WATCH_MAX_SEARCHES),
+    searchAgainDays: Math.max(0, parseInt(process.env.WATCH_SEARCH_AGAIN_DAYS || '0', 10) || 0),
+    // true: ask the AI only about pages that changed since they were last read
+    skipUnchanged: process.env.WATCH_SKIP_UNCHANGED === 'true',
   },
   /** Operation logs older than this many days are purged. */
   logRetentionDays: 90,
