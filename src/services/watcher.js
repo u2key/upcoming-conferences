@@ -291,9 +291,14 @@ async function searchNextEditions({ robotsCache, report, pause, manual = false }
       .map((r) => (JSON.parse(r.payload).fields || {}).tag)
       .filter(Boolean)
   );
+  // Never searched first, then the longest ago, so repeated runs (manual ones too) work through every series
+  const lastAsked = new Map(
+    db.prepare(`SELECT key, asked_at FROM tagging_asked WHERE key LIKE 'search:%'`).all().map((r) => [r.key.slice('search:'.length), r.asked_at])
+  );
   const missing = conferences
     .listMissingTags()
-    .filter(({ tag }) => !recentlyAsked.has(`search:${tag}`) && !pendingTags.has(tag))
+    .filter(({ tag, latest }) => !recentlyAsked.has(`search:${tag}`) && !pendingTags.has(tag) && yearOf(conferences.toPublic(latest)))
+    .sort((a, b) => (lastAsked.get(a.tag) || '').localeCompare(lastAsked.get(b.tag) || ''))
     .slice(0, config.watch.maxSearches);
 
   for (const { tag, latest } of missing) {

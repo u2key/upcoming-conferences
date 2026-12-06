@@ -1140,6 +1140,43 @@ describe('suggestions', () => {
     }
   });
 
+  it('works through every series over repeated manual searches', async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM tagging_asked WHERE key LIKE 'search:%'`).run();
+    for (const n of [1, 2, 3, 4, 5]) {
+      await add({ name: `Rotate${n} 2026`, tag: `rotate${n}`, startDate: '2026-02-01', endDate: '2026-02-02', website: `${base}/rotate${n}-old/` });
+    }
+    const all = require('../src/services/conferences').listMissingTags().map((m) => m.tag);
+    const searched = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (req.config.tools) searched.push(JSON.parse(req.contents).last_edition.tag);
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"found":false,"series_areas":[],"conference_tags":[],"conferences":[]}' };
+        },
+      },
+    });
+    const cfg = require('../src/config').watch;
+    cfg.maxAiCalls = 500;
+    cfg.maxSearches = 3;
+    try {
+      const waiting = new Set(require('../src/services/suggestions').listPending().filter((s) => s.kind === 'next_url').map((s) => s.fields.tag));
+      const due = all.filter((t) => !waiting.has(t)); // a next edition waiting for review needs no search
+      const runs = Math.ceil(due.length / 3);
+      for (let i = 0; i < runs; i += 1) {
+        await watcher.runNow('daily');
+        // asked_at has one-second resolution: keep runs apart
+        db.prepare(`UPDATE tagging_asked SET asked_at = datetime(asked_at, '-${runs - i} minutes') WHERE key LIKE 'search:%'`).run();
+      }
+      // The first round covers every series once; a run with slots to spare starts over with the oldest
+      assert.deepEqual(searched.slice(0, due.length).sort(), [...due].sort());
+    } finally {
+      cfg.maxAiCalls = 3;
+      cfg.maxSearches = 10;
+      llm.setClientForTests(stub);
+    }
+  });
+
   it('tells a page of this edition from others', () => {
     const conf = { name: 'IEEE AICAS 2026' };
     assert.ok(watcher.namesEdition('Welcome to AICAS 2027 in Tokyo', conf, 'aicas', 2027));
