@@ -1071,6 +1071,75 @@ describe('suggestions', () => {
     assert.ok(!watcher.presentsEdition('RAW 2026, May. Call for papers for 2027 opens soon', conf, 'RAW', 2027));
   });
 
+  it('can search with Tavily instead, letting the AI pick only among its results', async () => {
+    const webSearch = require('../src/services/webSearch');
+    const markAsked = getDb().prepare(`INSERT OR REPLACE INTO tagging_asked (key) VALUES (?)`);
+    for (const { tag } of require('../src/services/conferences').listMissingTags()) markAsked.run(`search:${tag}`);
+    pages.set('/tv/new-home/', { body: '<h1>TVSYM 2027</h1><p>The Tavily Symposium 2027, Osaka, July 5, 2027</p>' });
+    await add({ name: 'TVSYM 2026', tag: 'tvsym', startDate: '2026-07-01', endDate: '2026-07-02', website: `${base}/tv/old/` });
+    await add({ name: 'Madeup Forum 2026', tag: 'madeup', startDate: '2026-07-01', endDate: '2026-07-02', website: `${base}/madeup-old/` });
+
+    const tavily = [];
+    let tavilyStatus = 200;
+    webSearch.setFetchForTests(async (url, init) => {
+      tavily.push({ url, init, body: JSON.parse(init.body) });
+      const q = JSON.parse(init.body).query;
+      const results = q.startsWith('tvsym')
+        ? [{ url: 'https://wikilike.example/tvsym', title: 'TVSYM list', content: '...' }, { url: `${base}/tv/new-home/`, title: 'TVSYM 2027', content: 'The Tavily Symposium 2027' }]
+        : [{ url: 'https://elsewhere.example/', title: 'Something', content: 'Unrelated' }];
+      return { ok: tavilyStatus === 200, status: tavilyStatus, text: async () => (tavilyStatus === 200 ? JSON.stringify({ results }) : '{"detail":{"error":"plan limit"}}') };
+    });
+    const picks = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          assert.equal(req.config.tools, undefined, 'no Google Search with Tavily');
+          if (/pick the official website/.test(req.config.systemInstruction)) {
+            picks.push(req);
+            const tag = JSON.parse(req.contents.split('\n\n<document>')[0]).last_edition.tag;
+            const website = tag === 'tvsym' ? `${base}/tv/new-home` : `${base}/invented/`; // the second was not in the results
+            return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify({ found: true, website, name: `${tag.toUpperCase()} 2027`, year: 2027, evidence: '2027年の公式サイト' }) };
+          }
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"series_areas":[],"conference_tags":[],"conferences":[]}' };
+        },
+      },
+    });
+    process.env.TAVILY_API_KEY = 'tvly-test';
+    require('../src/config').watch.maxAiCalls = 50;
+    try {
+      const report = await watcher.runAll({ pages: false });
+      assert.equal(report.searched, 2, JSON.stringify(report));
+      assert.equal(report.found, 1);
+      // The request: our key as a bearer token, a basic (1 credit) search, the series and the next year
+      assert.equal(tavily[0].url, 'https://api.tavily.com/search');
+      assert.equal(tavily[0].init.headers.Authorization, 'Bearer tvly-test');
+      assert.equal(tavily.find((t) => /^tvsym/.test(t.body.query)).body.query, 'tvsym TVSYM 2027');
+      assert.equal(tavily[0].body.search_depth, 'basic');
+      assert.ok(tavily[0].body.exclude_domains.includes('wikicfp.com'));
+      // The results reach the model as untrusted data
+      assert.ok(picks.some((r) => /<document>[\s\S]*new-home[\s\S]*<\/document>/.test(r.contents)));
+
+      const found = (await pending()).filter((s) => s.kind === 'next_url' && s.fields.tag === 'tvsym');
+      assert.equal(found.length, 1);
+      assert.equal(found[0].fields.website, `${base}/tv/new-home/`, 'the result URL as Tavily gave it');
+      assert.match(found[0].evidence, /Web検索（Tavily）/);
+      assert.ok(!(await pending()).some((s) => s.fields && s.fields.tag === 'madeup'), 'a URL the model made up is not used');
+
+      // Out of credits: searching stops for the run, the rest goes on
+      tavilyStatus = 432;
+      await add({ name: 'Credits Meeting 2026', tag: 'credits', startDate: '2026-07-01', endDate: '2026-07-02', website: `${base}/credits-old/` });
+      const out = await watcher.runAll({ pages: false });
+      assert.equal(out.llmStopped, false);
+      assert.ok(out.errors.some((e) => /credits の検索: Tavily の今月の利用枠/.test(e)), JSON.stringify(out.errors));
+    } finally {
+      delete process.env.TAVILY_API_KEY;
+      webSearch.setFetchForTests(null);
+      require('../src/config').watch.maxAiCalls = 3;
+      pages.delete('/tv/new-home/');
+      llm.setClientForTests(stub);
+    }
+  });
+
   it('tells a page of this edition from others', () => {
     const conf = { name: 'IEEE AICAS 2026' };
     assert.ok(watcher.namesEdition('Welcome to AICAS 2027 in Tokyo', conf, 'aicas', 2027));

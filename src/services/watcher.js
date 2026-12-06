@@ -16,6 +16,7 @@ const config = require('../config');
 const conferences = require('./conferences');
 const suggestions = require('./suggestions');
 const llm = require('./llm');
+const webSearch = require('./webSearch');
 const { fetchText, htmlToText, extractLinks, isAllowedByRobots } = require('./safeFetch');
 
 const MAX_PAGE_CHARS = 60000;
@@ -334,7 +335,8 @@ async function searchNextEditions({ robotsCache, report, pause, manual = false }
       report.unconfirmed += 1;
       continue;
     }
-    const evidence = `Google検索で ${url} が見つかりました${found.evidence ? `（${found.evidence}）` : ''}`;
+    const how = webSearch.provider() === 'tavily' ? 'Web検索（Tavily）' : 'Google検索';
+    const evidence = `${how}で ${url} が見つかりました${found.evidence ? `（${found.evidence}）` : ''}`;
     if (await suggestNextEdition({ conf, tag, year: nextYear, url, text: page.text, evidence, name: found.name, report })) {
       report.suggested += 1;
       report.found += 1;
