@@ -137,6 +137,16 @@ function store({ kind, conferenceId = null, fields, source = '', evidence = '', 
  * or a new one. Proposals that change nothing, or would duplicate an existing
  * conference, are skipped.
  */
+/**
+ * Whether a conference has already started (or, without a start date, ended):
+ * a new one like that is never worth suggesting, and is usually last year's
+ * edition read off a page by mistake.
+ */
+function startsInPast(fields) {
+  const date = fields && (fields.startDate || fields.endDate);
+  return !!date && String(date).slice(0, 10) < new Date().toISOString().slice(0, 10);
+}
+
 /** The year an edition is held, from its dates or else a year in its name; null when neither tells. */
 function editionYear(conf) {
   const fromDate = /^(\d{4})/.exec(conf.startDate || conf.endDate || '');
@@ -155,6 +165,7 @@ function suggestFromProposal(proposal, { kind, source = '', userId = null, targe
     return store({ kind, conferenceId: current.id, fields: changes, source, evidence, userId });
   }
   if (targetId != null || !fields.name) return null;
+  if (startsInPast(fields)) return null;
   const all = conferences.list({ includeHidden: true });
   // Many series keep one address and rewrite it every year: the same website is
   // the same conference only when the years agree (or one can't be told)
@@ -227,12 +238,17 @@ function listPending() {
   const result = [];
   for (const row of rows) {
     const suggestion = toPublic(row);
+    const dismiss = () => db.prepare(`UPDATE suggestions SET status = 'dismissed', resolved_at = datetime('now') WHERE id = ?`).run(row.id);
     if (suggestion.conferenceId != null) {
       suggestion.current = conferences.getById(suggestion.conferenceId);
       if (!suggestion.current) {
-        db.prepare(`UPDATE suggestions SET status = 'dismissed', resolved_at = datetime('now') WHERE id = ?`).run(row.id);
+        dismiss();
         continue;
       }
+    } else if (startsInPast(suggestion.fields)) {
+      // A new conference that has started meanwhile (or was suggested with past dates) is out of date
+      dismiss();
+      continue;
     }
     result.push(suggestion);
   }
@@ -367,6 +383,7 @@ async function suggestTagging({ userId = null, purpose = 'read', fromWatcher = f
 
 module.exports = {
   editionYear,
+  startsInPast,
   changes,
   changed,
   KINDS,

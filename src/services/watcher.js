@@ -162,11 +162,19 @@ async function suggestNextEdition({ conf, tag, year, url, text, evidence, name =
   };
   if (llm.isEnabled() && !report.llmStopped && (await useAiCall(report))) {
     try {
-      const [first] = await llm.extractConferences({
+      const proposals = await llm.extractConferences({
         document: text,
         known: suggestions.knownConferences().filter((c) => c.tag === tag),
         purpose: 'watch',
       });
+      // Only what was read about this edition: a page often still shows the last one's dates
+      const first = proposals.find((p) => {
+        const read = suggestions.sanitize(p).fields;
+        // its dates, or else the year in its name, must be this edition's; nothing stated contradicts nothing
+        const stated = suggestions.editionYear({ startDate: read.startDate, endDate: read.endDate, name: read.name });
+        return stated == null || stated === year;
+      });
+      if (!first && proposals.length) evidence = `${evidence}。${year}年の日程は読み取れませんでした`.slice(0, 300);
       if (first) {
         const read = suggestions.sanitize(first).fields;
         // A name without the year (as a site's title often is) would not tell the editions apart
@@ -313,7 +321,7 @@ async function searchNextEditions({ robotsCache, report, pause, manual = false }
       continue;
     }
     db.prepare(`INSERT INTO tagging_asked (key) VALUES (?) ON CONFLICT(key) DO UPDATE SET asked_at = datetime('now')`).run(`search:${tag}`);
-    if (!found.found || !isHttp(found.website)) continue;
+    if (!found.found || !isHttp(found.website) || webSearch.isListingSite(found.website)) continue;
     const nextYear = found.year && found.year > year && found.year <= year + 2 ? found.year : year + 1;
     if (knownSites.has(found.website) || found.website === conf.website) continue;
     if (db.prepare('SELECT 1 FROM suggestions WHERE source = ?').get(found.website)) continue;

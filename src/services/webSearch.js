@@ -15,6 +15,17 @@ const TIMEOUT_MS = 30000;
 // Listing, ranking and social sites: never the conference's own site
 const EXCLUDED_DOMAINS = [
   'wikicfp.com',
+  'conferenceradar.gitlab.io',
+  'conferencealerts.com',
+  'allconferencealert.com',
+  'internationalconferencealerts.com',
+  'waset.org',
+  'call4paper.com',
+  'ccfddl.com',
+  'aideadlin.es',
+  'sec-deadlines.github.io',
+  'confsearch.org',
+  'resurchify.com',
   'conferenceindex.org',
   'conference-service.com',
   'easychair.org',
@@ -97,4 +108,14 @@ async function search(query, { maxResults = 8 } = {}) {
     .map((r) => ({ url: r.url, title: String(r.title || '').slice(0, 300), content: String(r.content || '').slice(0, 1500) }));
 }
 
-module.exports = { provider, search, setFetchForTests, EXCLUDED_DOMAINS };
+/** Whether a URL is on one of the listing sites, which are never a conference's own site. */
+function isListingSite(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return EXCLUDED_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { provider, search, setFetchForTests, isListingSite, EXCLUDED_DOMAINS };

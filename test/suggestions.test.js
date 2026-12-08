@@ -1215,6 +1215,64 @@ describe('suggestions', () => {
     }
   });
 
+  it('never suggests a new conference that has already started', async () => {
+    reply = () => ({
+      conferences: [
+        proposal({ name: 'Past Meeting 2026', type: 'international', start_date: '2026-01-10', end_date: '2026-01-12' }),
+        proposal({ name: 'Future Meeting 2027', type: 'international', start_date: '2027-01-10' }),
+      ],
+    });
+    const done = await readText({ cookie: admin, body: { text: 'Past Meeting 2026 and Future Meeting 2027' } });
+    assert.deepEqual(done.json.created.map((s) => s.fields.name), ['Future Meeting 2027']);
+
+    // One suggested earlier that has started since is withdrawn when the list is read
+    const stale = require('../src/services/suggestions');
+    const db = getDb();
+    const row = db.prepare(`SELECT id, payload FROM suggestions WHERE id = ?`).get(done.json.created[0].id);
+    const payload = JSON.parse(row.payload);
+    payload.fields.startDate = '2026-01-10';
+    db.prepare(`UPDATE suggestions SET payload = ? WHERE id = ?`).run(JSON.stringify(payload), row.id);
+    assert.ok(!stale.listPending().some((s) => s.id === row.id));
+    assert.equal(db.prepare(`SELECT status FROM suggestions WHERE id = ?`).get(row.id).status, 'dismissed');
+  });
+
+  it('leaves out the last edition\'s dates read off the next edition\'s page, and listing sites', async () => {
+    const webSearch = require('../src/services/webSearch');
+    assert.ok(webSearch.isListingSite('https://conferenceradar.gitlab.io/conference/ieee-socc/'));
+    assert.ok(webSearch.isListingSite('http://www.wikicfp.com/cfp/'));
+    assert.ok(!webSearch.isListingSite('https://www.ieee-socc.org/'));
+
+    const markAsked = getDb().prepare(`INSERT OR REPLACE INTO tagging_asked (key) VALUES (?)`);
+    for (const { tag } of require('../src/services/conferences').listMissingTags()) markAsked.run(`search:${tag}`);
+    pages.set('/oldates/', { body: '<h1>OLDT 2027 will be in Las Vegas</h1><p>OLDT 2026: Sep 30, 2026, Heidelberg</p>' });
+    await add({ name: 'OLDT 2026', tag: 'oldt', startDate: '2026-09-30', endDate: '2026-10-02', website: `${base}/oldates/` });
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          if (/extract academic conference/.test(req.config.systemInstruction) && /OLDT/.test(req.contents)) {
+            // The page's only dates are last year's
+            return { candidates: [{ finishReason: 'STOP' }], text: JSON.stringify({ conferences: [proposal({ name: 'IEEE OLDT', start_date: '2026-09-30', end_date: '2026-10-02', location: 'Heidelberg, Germany' })] }) };
+          }
+          return { candidates: [{ finishReason: 'STOP' }], text: '{"found":false,"series_areas":[],"conference_tags":[],"conferences":[]}' };
+        },
+      },
+    });
+    require('../src/config').watch.maxAiCalls = 50;
+    try {
+      await watcher.runAll({ pages: false });
+      const [found] = (await pending()).filter((s) => s.kind === 'next_url' && s.fields.tag === 'oldt');
+      assert.ok(found, 'the next edition is still suggested');
+      assert.equal(found.fields.name, 'OLDT 2027');
+      assert.equal(found.fields.startDate, undefined);
+      assert.equal(found.fields.location, undefined);
+      assert.match(found.evidence, /2027年の日程は読み取れませんでした/);
+    } finally {
+      require('../src/config').watch.maxAiCalls = 3;
+      pages.delete('/oldates/');
+      llm.setClientForTests(stub);
+    }
+  });
+
   it('tells a page of this edition from others', () => {
     const conf = { name: 'IEEE AICAS 2026' };
     assert.ok(watcher.namesEdition('Welcome to AICAS 2027 in Tokyo', conf, 'aicas', 2027));
