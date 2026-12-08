@@ -86,12 +86,6 @@ function getDb() {
       // Research areas of a conference, comma separated
       db.prepare("ALTER TABLE conferences ADD COLUMN areas TEXT NOT NULL DEFAULT ''").run();
     }
-    for (const table of ['users', 'account_applications']) {
-      const columns = db.prepare(`PRAGMA table_info('${table}')`).all().map((r) => r.name);
-      if (!columns.includes('notify_email')) {
-        db.prepare(`ALTER TABLE ${table} ADD COLUMN notify_email INTEGER NOT NULL DEFAULT 1`).run();
-      }
-    }
     migrateOperationLogsActions(db, schema);
     migrateSuggestionKinds(db, schema);
     reconcileTagAreas(db);

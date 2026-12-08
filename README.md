@@ -15,7 +15,6 @@
 - 学会の分野（複数可）。分野はタグごとに共通で、フォームにタグを入力すると自動で反映され、保存すると同じタグの全レコードが更新される。一覧のチェックボックスで表示を絞り込み。iframe 用に `?areas=機械学習,ネットワーク&theme=dark` で初期状態を指定可能（iframe 内の既定はライト表示）
 - 更新の提案（ログイン時。AIに読み取らせる操作と手動の確認は管理者のみ、届いた提案の確認・反映は編集者も可）: CFPメールなどの文章を貼り付けるとAI（Gemini または Claude）が学会情報を読み取り、変更点を提案。6時間ごとに未開催の学会のサイト（登録URLと、そこからリンクされた Call for Papers・Important Dates などのページ）を毎回すべてAIで読み、日程の変更があれば提案。毎日1回、前回のURLの年を1つ進めたページが見つかれば次回開催を提案。URLに年がなく毎年同じページを書き換える学会は、前回のページを読み直し、見出しなどに「RAW 2027」のように略称と翌年（隔年なら翌々年）が並んでいれば、同じURLで次回開催を提案。URLがまるごと変わった学会は、Web検索（Tavily、または Gemini の Google 検索）で次回の公式サイトを探させ、サーバがそのページを開いて学会名と開催年が書かれていると確かめたものだけを提案（毎日の確認のたびに全シリーズ）。提案は確認してから反映する
 - 学会はタグ（tag）で識別。タグ単位で「全レコードが非表示」の場合に通知を表示
-- 未登録の学会の登録を促す通知メール（毎月第1月曜日に自動送信、管理コンソールからプレビュー付きで手動送信。受信はユーザごとに選択可能でデフォルトはオン）
 - サーバ側で SameSite=None; Secure 指定のクロスサイト cookie を有効化可能（iframe 埋め込み対応）
 - 生データ出力 API: `/api/conferences/export`（JSON/NDJSON, CORS 対応）
 - カレンダー配信: `/api/conferences/calendar.ics`（iCalendar。Google カレンダーなどで購読可能）
@@ -74,7 +73,7 @@ SMTP / メール関連
 - GEMINI_API_VERSION=v1beta（プレビュー版のモデルは v1beta にのみある。使えるモデルの一覧: `curl -H "x-goog-api-key: キー" https://generativelanguage.googleapis.com/v1beta/models`）
 - Claude を使う場合: ANTHROPIC_API_KEY=、CLAUDE_MODEL=claude-opus-5-5、LLM_EFFORT=medium（両方のキーがあるときは LLM_PROVIDER=gemini|anthropic で選択）
 - Gemini API の無料枠（キーのプロジェクトに Cloud Billing がない場合）では、送った内容を Google が製品改善に使い、人が読むことがあります。サーバは送る前にメールアドレスとラベル付きの電話番号を伏せます
-- WATCH_ENABLED=true / WATCH_INTERVAL_HOURS=6（学会サイトとCFPページの確認間隔）/ WATCH_HOUR=4（次回開催URLの確認は毎日この時刻以降に1回、NOTIFICATION_TIMEZONE 基準）
+- WATCH_ENABLED=true / WATCH_INTERVAL_HOURS=6（学会サイトとCFPページの確認間隔）/ WATCH_HOUR=4（次回開催URLの確認は毎日この時刻以降に1回、TIMEZONE 基準）
 - 既定では毎回の確認で全ページをAIで読み、未登録の全シリーズを検索する。次の設定で制限を戻せる（0・未設定は制限なし）
 - WATCH_MAX_PAGES=0 / WATCH_DELAY_MS=2000（1回に確認するページ数の上限と、アクセスの間隔）
 - WATCH_MAX_AI_CALLS=0 / WATCH_AI_DELAY_MS=5000（1回の確認で AI を呼ぶ回数の上限と、呼び出しの間隔。上限を超えた分は次回以降に、前回読んだのが古いページから読む）
@@ -82,9 +81,8 @@ SMTP / メール関連
 - TAVILY_API_KEY=（次回開催のWeb検索に Tavily を使う。無料プランは月1,000回、カード不要。検索1回で1クレジット。設定すると Gemini の Google 検索より優先し、検索結果から AI が公式サイトを選ぶ。Claude でも使える）/ WEB_SEARCH_PROVIDER=（tavily / gemini / none。空なら Tavily のキーがあれば tavily、なければ gemini）
 - WATCH_MAX_SEARCHES=0 / WATCH_SEARCH_AGAIN_DAYS=0（1回の確認でWeb検索するシリーズ数の上限と、同じシリーズを再び検索するまでの日数。手動実行は日数を待たない。Tavily の無料枠は月1,000回なので、未登録が33シリーズを超えると毎日全件では月末に足りなくなる。足りなくなると検索だけ止まり、ほかは続く。Gemini の Google 検索は通常の呼び出しとは別の利用枠で、無料枠では使えない。検索が使えなくても読み取りとタグ付けは続く）
 
-通知メール
-- NOTIFICATION_TIMEZONE=Asia/Tokyo   # 第1月曜日の判定に使うタイムゾーン
-- NOTIFICATION_HOUR=9                # 自動送信を開始する時刻（時）
+タイムゾーン
+- TIMEZONE=Asia/Tokyo   # サイト確認の時刻（WATCH_HOUR、6時間ごとの区切り）の基準。以前の NOTIFICATION_TIMEZONE も読む
 
 備考: SMTP_* を未設定にすると開発用にメールは console.log に出力されます。
 
@@ -193,9 +191,6 @@ GET /api/conferences/calendar.ics
 - DELETE `/api/conferences/:id` — 恒久削除（管理者のみ。操作ログに記録、ロールバック不可）
 - DELETE `/api/conferences/by-tag/:tag` — タグ単位の一括恒久削除（管理者のみ。全レコードが非表示または終了済みのタグに限る。表示中のレコードがあれば 409。各レコードを操作ログに記録）
 
-- PUT `/api/auth/notification-preference` — 自分の通知メールの受信設定（認証。`{ "notifyEmail": true|false }`）
-- GET `/api/admin/notifications` — 通知メールのプレビュー・受信者・送信履歴（管理者のみ。送信はしない）
-- POST `/api/admin/notifications/send` — 通知メールの手動送信（管理者のみ。未登録タグまたは受信者がなければ 409）
 
 更新の提案（すべてログインが必要）:
 - GET `/api/suggestions` — 確認待ちの提案
@@ -209,11 +204,6 @@ GET /api/conferences/calendar.ics
 - 外部サイトへのアクセスは `robots.txt` に従い、間隔をあけて行います（User-Agent: `UpcomingConferencesBot`）。
 - サーバから内部ネットワーク（プライベート・ループバック・リンクローカルなどのアドレス）へは接続しません。リダイレクト先も含め、名前解決後のアドレスで確認します。
 - 貼り付けた文章と学会ページの本文は AI の API（Google または Anthropic）に送られます。AI の出力は日付・URL などをサーバで検証し、提案として保存するだけで、学会情報を直接は変更しません。
-
-通知メールの自動送信:
-- 第1月曜日の NOTIFICATION_HOUR 時以降に送信します。送信済みの月は `notification_runs` に記録し、再起動しても二重送信しません。
-- その日にサーバが停止していた月は、後から送信しません（翌月まで待ちます）。
-- 未登録の学会タグがなければメールは送りません。
 
 LAN内ログイン（署名方式）:
 - 管理コンソールの「LAN内ログイン」で、編集者アカウント・LAN内サーバの種類（PHP 7.2以上+sodium / Node.js 16以上）・設置先URL・署名を許可する接続元（任意）を指定してコードを発行・ダウンロードし、LAN内サーバに設置します。

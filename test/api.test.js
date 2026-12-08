@@ -313,13 +313,11 @@ describe('API integration', () => {
       ['POST', `/api/conferences/${secret.id}/unhide`],
       ['DELETE', `/api/conferences/${shown.id}`],
       ['DELETE', '/api/conferences/by-tag/read-mixed'],
-      ['PUT', '/api/auth/notification-preference'],
       ['POST', '/api/auth/change-password'],
       ['POST', '/api/admin/applications/1/approve'],
       ['POST', '/api/admin/applications/1/reject'],
       ['POST', '/api/admin/applications/1/visibility'],
       ['POST', '/api/admin/logs/1/rollback'],
-      ['POST', '/api/admin/notifications/send'],
       ['POST', '/api/admin/users/1/reset-password'],
       ['POST', '/api/admin/users/1/admin'],
     ]) {
@@ -330,7 +328,7 @@ describe('API integration', () => {
     assert.equal(JSON.stringify((await request('GET', '/api/conferences?includeHidden=1', { cookie })).json), before);
 
     // Personal data stays private
-    for (const path of ['/api/admin/users', '/api/admin/logs', '/api/admin/applications', '/api/admin/notifications']) {
+    for (const path of ['/api/admin/users', '/api/admin/logs', '/api/admin/applications']) {
       assert.equal((await request('GET', path)).status, 401, path);
     }
   });

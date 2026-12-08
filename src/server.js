@@ -12,7 +12,6 @@ const { ensureAdmin } = require('./db/init');
 const SqliteSessionStore = require('./middleware/session-store');
 const { loadUser } = require('./middleware/auth');
 const { attachSocket } = require('./socket');
-const notifications = require('./services/notifications');
 const watcher = require('./services/watcher');
 
 const authRoutes = require('./routes/auth');
@@ -109,7 +108,6 @@ function start() {
     console.log(`upcoming-conferences listening on http://localhost:${config.port}`);
     console.log(`  env=${config.nodeEnv}  db=${config.dbPath}`);
   });
-  notifications.startScheduler();
   watcher.startWatcher();
 }
 

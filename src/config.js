@@ -42,11 +42,8 @@ module.exports = {
   crossSiteCookies: process.env.CROSS_SITE_COOKIES === 'true',
   /** Whether to append Partitioned attribute to cookies (CHIPS). Not universally supported; enable if desired. */
   cookiePartitioned: process.env.COOKIE_PARTITIONED === 'true',
-  /** Monthly notification mail: sent on the first Monday from this hour, in this time zone. */
-  notification: {
-    timeZone: process.env.NOTIFICATION_TIMEZONE || 'Asia/Tokyo',
-    hour: parseInt(process.env.NOTIFICATION_HOUR || '9', 10),
-  },
+  /** The time zone the website check's schedule (WATCH_HOUR, six-hour slots) runs in. NOTIFICATION_TIMEZONE is its older name. */
+  timeZone: process.env.TIMEZONE || process.env.NOTIFICATION_TIMEZONE || 'Asia/Tokyo',
   /** Reading conference information from text with an AI model. Off without an API key. */
   llm: {
     // gemini | anthropic; empty picks whichever key is set, Gemini first

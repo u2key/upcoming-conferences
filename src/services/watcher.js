@@ -474,7 +474,7 @@ const isRunning = () => running;
 
 function localDayAndHour(now) {
   const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: config.notification.timeZone,
+    timeZone: config.timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',

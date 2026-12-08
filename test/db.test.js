@@ -152,8 +152,9 @@ describe('database', () => {
     const Database = require('better-sqlite3');
     const config = require('../src/config');
     const schema = fs.readFileSync(path.join(__dirname, '../src/db/schema.sql'), 'utf8');
-    const oldSchema = schema.replace(", 'delete'))", '))').replace(/^\s*notify_email .*\n/gm, '').replace(/^\s*areas .*\n/gm, '').replace(", 'page_update', 'tagging'))", ", 'page_update'))");
-    assert.ok(!oldSchema.includes('notify_email'));
+    const oldSchema = schema.replace(", 'delete'))", '))').replace("  is_active INTEGER NOT NULL DEFAULT 1,\n", "  is_active INTEGER NOT NULL DEFAULT 1,\n  notify_email INTEGER NOT NULL DEFAULT 1,\n").replace(/^\s*areas .*\n/gm, '').replace(", 'page_update', 'tagging'))", ", 'page_update'))");
+    // a database from when the notification mail existed still has its column
+    assert.ok(oldSchema.includes('notify_email'));
     assert.notEqual(oldSchema, schema);
 
     const oldPath = path.join(tmpDir, 'old.db');
@@ -196,10 +197,11 @@ describe('database', () => {
       const conferenceColumns = db.prepare(`PRAGMA table_info('conferences')`).all();
       assert.ok(conferenceColumns.some((c) => c.name === 'areas'));
 
-      // Existing users default to receiving the notification mail
-      assert.equal(db.prepare('SELECT notify_email FROM users WHERE id = 7').get().notify_email, 1);
-      const applicationColumns = db.prepare(`PRAGMA table_info('account_applications')`).all();
-      assert.ok(applicationColumns.some((c) => c.name === 'notify_email'));
+      // The notification mail's old column is left alone and doesn't get in the way of new users
+      db.prepare(
+        `INSERT INTO users (username, email, password_hash, full_name, affiliation, is_admin, is_active) VALUES ('newer', 'n@x.jp', 'h', 'N', '', 0, 1)`
+      ).run();
+      assert.equal(db.prepare(`SELECT notify_email FROM users WHERE username = 'newer'`).get().notify_email, 1);
 
       const names = db.prepare(`SELECT name FROM sqlite_master`).all().map((r) => r.name);
       assert.ok(names.includes('idx_operation_logs_created'));
