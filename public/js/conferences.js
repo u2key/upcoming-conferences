@@ -73,6 +73,34 @@ function renderAreaFilter() {
   options.querySelectorAll('input[data-area]').forEach((input) => {
     input.checked = isAreaChecked(input.dataset.area);
   });
+  renderAreaSummary();
+}
+
+/** What is selected, next to the heading, so a filter shows even while the list is folded. */
+function renderAreaSummary() {
+  const choices = [...document.querySelectorAll('#area-options input[data-area]')].map((i) => i.dataset.area);
+  const checked = choices.filter(isAreaChecked);
+  document.getElementById('area-summary').textContent =
+    checked.length === choices.length ? 'すべて表示' : checked.length ? `${checked.join('、')} を表示` : '選択なし';
+}
+
+const AREAS_OPEN_KEY = 'uc-areas-open';
+
+/** Folded at first; remembers whether this browser left it open. */
+function setupAreaFold() {
+  const filter = document.getElementById('area-filter');
+  try {
+    filter.open = localStorage.getItem(AREAS_OPEN_KEY) === '1';
+  } catch {
+    // storage can be refused in an iframe; it just starts folded
+  }
+  filter.addEventListener('toggle', () => {
+    try {
+      localStorage.setItem(AREAS_OPEN_KEY, filter.open ? '1' : '0');
+    } catch {
+      // not remembered then
+    }
+  });
 }
 
 /** Keep the URL matching the selection, so it survives a reload and can be used as an embed URL. */
@@ -161,6 +189,7 @@ function finishAreaRename() {
 
 function setupAreaFilter() {
   readAreaParam();
+  setupAreaFold();
   document.getElementById('area-options').addEventListener('click', (e) => {
     const button = e.target.closest('[data-rename]');
     if (button) startAreaRename(button.dataset.rename);
@@ -168,6 +197,7 @@ function setupAreaFilter() {
   document.getElementById('area-options').addEventListener('change', (e) => {
     if (e.target.dataset.area === undefined) return; // a name being edited
     areaDecisions.set(e.target.dataset.area, e.target.checked);
+    renderAreaSummary();
     syncAreaParam();
     renderTables();
   });
