@@ -197,6 +197,60 @@ function listTags({ includeHidden = false } = {}) {
     .map((r) => ({ tag: r.tag, areas: r.areas ? r.areas.split(',') : [], count: r.count }));
 }
 
+/** Areas in use, hidden records included, each with its series (tags) and the names of its untagged conferences. */
+function listAreas() {
+  const areas = new Map();
+  for (const conf of list({ includeHidden: true })) {
+    for (const area of conf.areas) {
+      if (!areas.has(area)) areas.set(area, { area, tags: new Set(), untagged: [] });
+      if (conf.tag) areas.get(area).tags.add(conf.tag);
+      else areas.get(area).untagged.push(conf.name);
+    }
+  }
+  return [...areas.values()]
+    .map((a) => ({ ...a, tags: [...a.tags].sort() }))
+    .sort((a, b) => a.area.localeCompare(b.area, 'ja'));
+}
+
+/**
+ * What replacing the areas `from` with `to` (or dropping them, without `to`)
+ * would do: the raw rows it changes with their new areas. `emptied` tells
+ * whether a record would be left without any area.
+ */
+function planAreaChange(from, to) {
+  const changes = [];
+  for (const row of getDb().prepare(`SELECT * FROM conferences WHERE areas <> '' ORDER BY id`).all()) {
+    const before = row.areas.split(',');
+    if (!before.some((area) => from.includes(area))) continue;
+    const after = [...new Set(before.map((area) => (from.includes(area) ? to : area)).filter(Boolean))];
+    changes.push({ row, areas: after.join(',') });
+  }
+  return { changes, emptied: changes.some((c) => !c.areas) };
+}
+
+/**
+ * Merge areas into one, or drop them, in every record (hidden ones too), each
+ * logged like an edit. A tag's records share their areas, so they stay in step.
+ * @returns {number} how many records changed
+ */
+function replaceAreas(from, to, userId) {
+  const db = getDb();
+  return db.transaction(() => {
+    const { changes, emptied } = planAreaChange(from, to);
+    if (emptied) {
+      const err = new Error('分野がなくなる学会があるため廃止できません');
+      err.status = 409;
+      throw err;
+    }
+    const update = db.prepare(`UPDATE conferences SET areas = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ?`);
+    for (const { row, areas } of changes) {
+      update.run(areas, userId, row.id);
+      audit.logOperation({ conferenceId: row.id, userId, action: 'update', beforeData: row, afterData: getRaw(row.id) });
+    }
+    return changes.length;
+  })();
+}
+
 /**
  * Create a conference and write an audit log entry.
  * With no areas given, it takes those of its tag. Given areas apply to the whole tag.
@@ -477,6 +531,9 @@ module.exports = {
   deleteHiddenByTag,
   listMissingTags,
   listTags,
+  listAreas,
+  planAreaChange,
+  replaceAreas,
   normalizeAreas,
   UNSET_AREA,
   COLUMNS,

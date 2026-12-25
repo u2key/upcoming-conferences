@@ -443,6 +443,21 @@ async function suggestTags(report, manual = false) {
   }
 }
 
+/** Propose merging or removing areas, in one AI call, when the areas changed since it was last asked. */
+async function suggestAreaChanges(report, manual = false) {
+  if (!llm.isEnabled() || report.llmStopped) return;
+  if (!(await useAiCall(report))) return;
+  try {
+    const result = await suggestions.suggestAreaChanges({ purpose: 'watch', fromWatcher: !manual });
+    if (result.nothingToAsk) report.aiCalls -= 1; // no call was made
+    report.suggested += result.created.length;
+    report.areaChanges = result.created.length;
+  } catch (err) {
+    report.errors.push(`分野の統廃合: ${err.message}`);
+    if (err.rateLimited) report.llmStopped = true;
+  }
+}
+
 /** One full pass. Concurrent calls return null instead of running twice. */
 async function runAll({ probe = true, pages = true, manual = false } = {}) {
   if (running) return null;
@@ -471,6 +486,7 @@ async function runAll({ probe = true, pages = true, manual = false } = {}) {
     // Once a day, after the pages, so they get the AI budget first
     if (probe) await searchNextEditions({ robotsCache, report, pause, manual });
     if (probe) await suggestTags(report, manual);
+    if (probe) await suggestAreaChanges(report, manual);
   } finally {
     running = false;
     suggestions.changed('watch-finished');
@@ -520,8 +536,8 @@ async function runIfDue(now = new Date()) {
 }
 
 /**
- * Run now, at an admin's request: 'pages', 'daily' (next editions and
- * tagging) or both. Unlike the schedule it searches and tags again at once.
+ * Run now, at an admin's request: 'pages', 'daily' (next editions, tagging
+ * and merging areas) or both. Unlike the schedule it searches and tags again at once.
  * Recorded in watch_runs as 'pages manual <local time>' / 'probe manual ...',
  * which leaves the scheduled runs' keys alone. Null when a run is going on.
  */
@@ -559,7 +575,7 @@ function latestRun(kind) {
 
 /** The latest page check, for showing when the sites were last looked at. */
 const lastRun = () => latestRun('pages');
-/** The latest daily check (next editions and tagging). */
+/** The latest daily check (next editions, tagging and merging areas). */
 const lastDailyRun = () => latestRun('probe');
 
 function startWatcher() {

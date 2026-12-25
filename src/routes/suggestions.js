@@ -99,14 +99,20 @@ router.post('/from-text', requireAdmin, (req, res) => {
   }
 });
 
-/** POST /api/suggestions/tagging — ask the AI for missing areas and tags. Returns 202 { jobId }. Admin only. */
-router.post('/tagging', requireAdmin, (req, res) => {
+/** Start an AI request that needs no input, answering 202 { jobId }. */
+const startAiJob = (work) => (req, res) => {
   dropOldJobs();
   if (!llm.isEnabled()) return res.status(503).json({ error: 'AIによる読み取りが設定されていません（GEMINI_API_KEY）' });
   if (hasRunningJob(req.user.id)) return res.status(409).json({ error: '前の読み取りがまだ終わっていません' });
   if (!allowTextRead(req.user.id)) return res.status(429).json({ error: `AIの利用は1時間に${TEXT_READS_PER_HOUR}回までです` });
-  res.status(202).json({ jobId: startJob(req.user.id, () => suggestions.suggestTagging({ userId: req.user.id })) });
-});
+  res.status(202).json({ jobId: startJob(req.user.id, () => work({ userId: req.user.id })) });
+};
+
+/** POST /api/suggestions/tagging — ask the AI for missing areas and tags. Returns 202 { jobId }. Admin only. */
+router.post('/tagging', requireAdmin, startAiJob(suggestions.suggestTagging));
+
+/** POST /api/suggestions/area-changes — ask the AI which areas to merge or remove. Returns 202 { jobId }. Admin only. */
+router.post('/area-changes', requireAdmin, startAiJob(suggestions.suggestAreaChanges));
 
 /** GET /api/suggestions/jobs/:jobId (and the older /from-text/:jobId) — { status: 'running' } until done, then the result */
 router.get(['/jobs/:jobId', '/from-text/:jobId'], (req, res) => {
@@ -121,7 +127,7 @@ router.get(['/jobs/:jobId', '/from-text/:jobId'], (req, res) => {
 /** POST /api/suggestions/check — run the website check now (admin only) */
 router.post('/check', requireAdmin, (req, res) => {
   if (watcher.isRunning()) return res.status(409).json({ error: 'サイトの確認を実行中です' });
-  // 'pages': the six-hourly page check; 'daily': next editions (URL and web search) and tagging; neither: both
+  // 'pages': the six-hourly page check; 'daily': next editions (URL and web search), tagging and merging areas; neither: both
   const what = req.body && req.body.what;
   if (what != null && what !== 'pages' && what !== 'daily') return res.status(400).json({ error: 'what は pages か daily です' });
   watcher.runNow(what).catch((err) => console.error('[watcher] manual run failed:', err.message));

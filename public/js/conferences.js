@@ -758,7 +758,7 @@ function onTableClick(e) {
 
 /* ---------- Suggestions ---------- */
 
-const SUGGESTION_KINDS = { text: '文章から', next_url: '次回のページ', page_update: 'サイトの更新', tagging: 'タグ・分野' };
+const SUGGESTION_KINDS = { text: '文章から', next_url: '次回のページ', page_update: 'サイトの更新', tagging: 'タグ・分野', area_change: '分野の統廃合' };
 const FIELD_LABELS = {
   name: '学会名',
   type: '区分',
@@ -782,6 +782,22 @@ function formatFieldValue(key, value) {
   return String(value);
 }
 
+/** An area change touches many conferences, so it shows which, and has no form to adjust it in. */
+function areaChangeCard(s) {
+  const { areaFrom, areaTo, areaToIsNew } = s.fields;
+  const names = areaFrom.map((area) => `「${area}」`).join('');
+  const title = areaTo ? `${names}を「${areaTo}」${areaToIsNew ? '（新しい分野）' : ''}に統合` : `${names}を廃止`;
+  const on = [...s.affected.tags, ...s.affected.untagged].join(', ');
+  return `<article class="suggestion" data-id="${s.id}">
+        <div class="suggestion-head"><span class="badge badge-pending">${SUGGESTION_KINDS[s.kind]}</span> <strong>${escapeHtml(title)}</strong></div>
+        <div class="hint">出典: AIによる分類${s.evidence ? `<br>「${escapeHtml(s.evidence)}」` : ''}<br>変更される学会（非表示・終了を含む${s.affected.count}件）: ${escapeHtml(on)}</div>
+        <div class="suggest-actions">
+          <button type="button" class="btn btn-sm" data-suggest="apply">適用</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-suggest="dismiss">却下</button>
+        </div>
+      </article>`;
+}
+
 function renderSuggestions() {
   const list = document.getElementById('suggest-list');
   const items = suggestionState.suggestions;
@@ -794,6 +810,7 @@ function renderSuggestions() {
   }
   list.innerHTML = items
     .map((s) => {
+      if (s.kind === 'area_change') return areaChangeCard(s);
       const isNew = s.conferenceId == null;
       const title = isNew ? `新規: ${s.fields.name || '（名前なし）'}` : s.current.name;
       const rows = Object.keys(FIELD_LABELS)
@@ -831,7 +848,8 @@ async function loadSuggestions() {
   }
   const read = document.getElementById('btn-suggest-read');
   const text = document.getElementById('suggest-text');
-  read.disabled = text.disabled = document.getElementById('btn-suggest-tagging').disabled = !suggestionState.llmEnabled;
+  read.disabled = text.disabled = !suggestionState.llmEnabled;
+  for (const id of ['btn-suggest-tagging', 'btn-suggest-areas']) document.getElementById(id).disabled = !suggestionState.llmEnabled;
   document.getElementById('suggest-llm-hint').textContent = suggestionState.llmEnabled
     ? `貼り付けた文章はAI（${suggestionState.llmProvider}）に送られて読み取られます。メールアドレスと電話番号は送る前に伏せます。読み取った内容は提案として下に並び、確認してから反映します。`
     : '文章からの読み取りは、サーバーにAIのAPIキーが設定されると使えます。サイトの確認による提案は届きます。';
@@ -905,26 +923,31 @@ function setupSuggestions() {
   startCheck('btn-watch-now', 'pages', 'サイトの確認を始めました。数分後に開き直してください。');
   startCheck('btn-daily-now', 'daily', '次回開催とタグ・分野の確認を始めました。数分後に開き直してください。');
 
-  const tagging = document.getElementById('btn-suggest-tagging');
-  tagging.addEventListener('click', async () => {
-    tagging.disabled = true;
-    status.textContent = 'AIがタグと分野を考えています…';
-    try {
-      const { jobId } = await api('/api/suggestions/tagging', { method: 'POST' });
-      const result = await waitForJob(jobId, (seconds) => {
-        status.textContent = `AIがタグと分野を考えています…（${seconds}秒）`;
-      });
-      const by = result.model ? `（${result.model}）` : '';
-      status.textContent = result.nothingToAsk
-        ? 'タグと分野はすべて設定済みか、確認待ちです。'
-        : by + (result.created.length ? `${result.created.length}件の提案を作りました。内容を確認してください。` : '提案できるものはありませんでした。');
-      await loadSuggestions();
-    } catch (err) {
-      status.textContent = err.message;
-    } finally {
-      tagging.disabled = !suggestionState.llmEnabled;
-    }
-  });
+  /** A button that has the AI look over the list, then shows how many suggestions came of it. */
+  const askButton = (buttonId, url, working, nothingToAsk) => {
+    const btn = document.getElementById(buttonId);
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      status.textContent = working;
+      try {
+        const { jobId } = await api(url, { method: 'POST' });
+        const result = await waitForJob(jobId, (seconds) => {
+          status.textContent = `${working}（${seconds}秒）`;
+        });
+        const by = result.model ? `（${result.model}）` : '';
+        status.textContent = result.nothingToAsk
+          ? nothingToAsk
+          : by + (result.created.length ? `${result.created.length}件の提案を作りました。内容を確認してください。` : '提案できるものはありませんでした。');
+        await loadSuggestions();
+      } catch (err) {
+        status.textContent = err.message;
+      } finally {
+        btn.disabled = !suggestionState.llmEnabled;
+      }
+    });
+  };
+  askButton('btn-suggest-tagging', '/api/suggestions/tagging', 'AIがタグと分野を考えています…', 'タグと分野はすべて設定済みか、確認待ちです。');
+  askButton('btn-suggest-areas', '/api/suggestions/area-changes', 'AIが分野の統廃合を考えています…', '分野が2つ以上登録されると使えます。');
 
   const read = document.getElementById('btn-suggest-read');
   read.addEventListener('click', async () => {

@@ -754,6 +754,112 @@ describe('suggestions', () => {
     llm.setClientForTests(stub);
   });
 
+  it('suggests merging and removing areas, and applies them everywhere', async () => {
+    const editor = (await request('POST', '/api/auth/login', { body: { username: 'ed', password: 'password1' } })).cookie;
+    const db = getDb();
+    const conferences = require('../src/services/conferences');
+    const areasOf = (id) => conferences.getById(id).areas;
+    const a26 = await add({ name: 'Merge A 2026', tag: 'merge-a', areas: ['ML', 'その他'], endDate: '2026-01-01' });
+    const a27 = await add({ name: 'Merge A 2027', tag: 'merge-a', startDate: '2027-06-01' });
+    const b27 = await add({ name: 'Merge B 2027', tag: 'merge-b', areas: ['機械学習', 'ML'], startDate: '2027-07-01' });
+    const c27 = await add({ name: 'Merge C 2027', areas: ['深層学習'], startDate: '2027-08-01' });
+    await request('POST', `/api/conferences/${a26.id}/hide`, { cookie: admin });
+    const suggestions = require('../src/services/suggestions');
+    const waiting = suggestions.suggestFromProposal(proposal({ name: 'Merge D 2099', start_date: '2099-01-01', areas: ['ML', '機械学習'] }), { kind: 'text' });
+
+    const sent = [];
+    let changes = [];
+    llm.setClientForTests({
+      models: {
+        generateContent: async (req) => {
+          const mine = /list of research areas tidy/.test(req.config.systemInstruction);
+          if (mine) sent.push(JSON.parse(req.contents));
+          return {
+            candidates: [{ finishReason: 'STOP' }],
+            text: JSON.stringify(mine ? { changes } : { conferences: [], series_areas: [], conference_tags: [], found: false }),
+          };
+        },
+      },
+    });
+    const ask = async () => {
+      const start = await request('POST', '/api/suggestions/area-changes', { cookie: admin });
+      assert.equal(start.status, 202, JSON.stringify(start.json));
+      for (;;) {
+        const r = await request('GET', `/api/suggestions/jobs/${start.json.jobId}`, { cookie: admin });
+        if (r.json.status !== 'running') return r.json;
+      }
+    };
+    const mine = async () => (await pending()).filter((s) => s.kind === 'area_change');
+    const act = (s, action) => request('POST', `/api/suggestions/${s.id}/${action}`, { cookie: editor });
+    const maxAiCalls = require('../src/config').watch.maxAiCalls;
+    require('../src/config').watch.maxAiCalls = 100;
+
+    try {
+      assert.equal((await request('POST', '/api/suggestions/area-changes', { cookie: editor })).status, 403);
+
+      changes = [
+        { action: 'merge', from: ['ML', '機械学習', '知らない分野'], to: '機械学習', reason: '同じ分野です' },
+        { action: 'remove', from: ['深層学習'], to: '', reason: 'would leave Merge C without areas' },
+        { action: 'merge', from: ['その他'], to: '雑多', reason: 'only a rename' },
+        { action: 'merge', from: ['その他', '深層学習'], to: 'A,B', reason: 'not one name' },
+        { action: 'merge', from: ['その他', '深層学習'], to: '未設定', reason: 'reserved' },
+        { action: 'merge', from: ['その他', '深層学習'], to: '', reason: 'no name' },
+        { action: 'merge', from: ['機械学習', '深層学習'], to: '機械学習', reason: 'overlaps the first' },
+        { action: 'remove', from: ['その他'], to: '', reason: '絞り込みに使えません' },
+      ];
+      assert.equal((await ask()).created.length, 2);
+      const ml = sent[0].areas.find((x) => x.area === 'ML');
+      assert.deepEqual(ml.series, ['merge-a', 'merge-b']);
+      const [remove, merge] = await mine();
+      assert.deepEqual(merge.fields, { areaFrom: ['ML'], areaTo: '機械学習', areaToIsNew: false });
+      assert.equal(merge.affected.count, 3, 'hidden records count too');
+      assert.deepEqual(merge.affected.tags, ['merge-a', 'merge-b']);
+      assert.equal((await ask()).created.length, 0, 'nothing twice while waiting');
+
+      assert.equal((await act(merge, 'apply')).status, 200);
+      for (const c of [a26, a27]) assert.deepEqual(areasOf(c.id), ['機械学習', 'その他']);
+      assert.deepEqual(areasOf(b27.id), ['機械学習']);
+      assert.deepEqual(suggestions.getById(waiting.id).fields.areas, ['機械学習'], 'waiting suggestions follow');
+      const log = db.prepare(`SELECT * FROM operation_logs WHERE conference_id = ? ORDER BY id DESC LIMIT 1`).get(b27.id);
+      assert.equal(log.action, 'update');
+      assert.equal(JSON.parse(log.before_data).areas, '機械学習,ML');
+      assert.equal((await act(merge, 'apply')).status, 409, 'only once');
+
+      // A removal that would by now leave a conference without areas is withdrawn
+      await request('PUT', `/api/conferences/${c27.id}`, { cookie: admin, body: { areas: ['その他'] } });
+      assert.equal((await act(remove, 'apply')).status, 409);
+      assert.deepEqual(areasOf(c27.id), ['その他']);
+      assert.equal((await mine()).length, 0);
+      await request('PUT', `/api/conferences/${c27.id}`, { cookie: admin, body: { areas: ['深層学習'] } });
+
+      // The daily check asks once for a set of areas, and again when it changes
+      changes = [{ action: 'merge', from: ['深層学習'], to: '機械学習', reason: 'r' }];
+      db.prepare(`DELETE FROM tagging_asked WHERE key LIKE 'areas:%'`).run();
+      sent.length = 0;
+      assert.equal((await watcher.runAll({ pages: false })).areaChanges, 1);
+      await act((await mine())[0], 'dismiss');
+      await watcher.runAll({ pages: false });
+      assert.equal(sent.length, 1, 'same areas: not asked again');
+      await request('PUT', `/api/conferences/${c27.id}`, { cookie: admin, body: { areas: ['深層学習', '新分野'] } });
+      changes = [{ action: 'merge', from: ['機械学習', '深層学習'], to: '知能情報学', reason: 'the declined one, worded differently' }];
+      assert.equal((await watcher.runAll({ pages: false })).areaChanges, 0);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[1].declined_changes, [{ action: 'merge', from: ['深層学習'], to: '機械学習' }]);
+
+      // By hand it may come back; merging into a new name works
+      assert.equal((await ask()).created.length, 1);
+      const [renamed] = await mine();
+      assert.equal(renamed.fields.areaToIsNew, true);
+      await act(renamed, 'apply');
+      assert.deepEqual(areasOf(c27.id), ['知能情報学', '新分野']);
+      assert.deepEqual(areasOf(a26.id), ['知能情報学', 'その他']);
+    } finally {
+      require('../src/config').watch.maxAiCalls = maxAiCalls;
+      await request('POST', `/api/suggestions/${waiting.id}/dismiss`, { cookie: admin });
+      llm.setClientForTests(stub);
+    }
+  });
+
   it('keeps the daily check within its AI budget, rotating through pages', async () => {
     getDb().prepare('DELETE FROM page_checks').run();
     for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {

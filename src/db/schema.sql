@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS lan_login (
 -- suggested changes to conferences, applied only when a person accepts them
 CREATE TABLE IF NOT EXISTS suggestions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL CHECK (kind IN ('text', 'next_url', 'page_update', 'tagging')),
+  kind TEXT NOT NULL CHECK (kind IN ('text', 'next_url', 'page_update', 'tagging', 'area_change')),
   -- the conference to change; NULL suggests a new one
   conference_id INTEGER,
   payload TEXT NOT NULL,
@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS page_checks (
   checked_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- what the daily check already asked the AI, so it isn't asked every day: tagging ('tag:X' or 'conf:N') and web searches for a next edition ('search:X')
+-- what the daily check already asked the AI, so it isn't asked every day: tagging ('tag:X' or 'conf:N'), merging a set of areas ('areas:<hash>') and web searches for a next edition ('search:X')
 CREATE TABLE IF NOT EXISTS tagging_asked (
   key TEXT PRIMARY KEY,
   asked_at TEXT NOT NULL DEFAULT (datetime('now'))

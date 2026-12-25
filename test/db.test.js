@@ -152,7 +152,7 @@ describe('database', () => {
     const Database = require('better-sqlite3');
     const config = require('../src/config');
     const schema = fs.readFileSync(path.join(__dirname, '../src/db/schema.sql'), 'utf8');
-    const oldSchema = schema.replace(", 'delete'))", '))').replace("  is_active INTEGER NOT NULL DEFAULT 1,\n", "  is_active INTEGER NOT NULL DEFAULT 1,\n  notify_email INTEGER NOT NULL DEFAULT 1,\n").replace(/^\s*areas .*\n/gm, '').replace(", 'page_update', 'tagging'))", ", 'page_update'))");
+    const oldSchema = schema.replace(", 'delete'))", '))').replace("  is_active INTEGER NOT NULL DEFAULT 1,\n", "  is_active INTEGER NOT NULL DEFAULT 1,\n  notify_email INTEGER NOT NULL DEFAULT 1,\n").replace(/^\s*areas .*\n/gm, '').replace(", 'page_update', 'tagging', 'area_change'))", ", 'page_update'))");
     // a database from when the notification mail existed still has its column
     assert.ok(oldSchema.includes('notify_email'));
     assert.notEqual(oldSchema, schema);
@@ -194,6 +194,8 @@ describe('database', () => {
 
       // Suggestions accept the 'tagging' kind after the rebuild
       db.prepare(`INSERT INTO suggestions (kind, payload, fingerprint) VALUES ('tagging', '{}', 'x')`).run();
+      db.prepare(`INSERT INTO suggestions (kind, payload, fingerprint) VALUES ('area_change', '{}', 'z')`).run();
+      assert.equal(db.prepare(`SELECT kind FROM suggestions WHERE fingerprint = 'old'`).get().kind, 'text');
       const conferenceColumns = db.prepare(`PRAGMA table_info('conferences')`).all();
       assert.ok(conferenceColumns.some((c) => c.name === 'areas'));
 

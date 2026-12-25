@@ -34,10 +34,10 @@ function migrateOperationLogsActions(database, schema) {
   })();
 }
 
-/** Older databases don't allow 'tagging' suggestions; rebuild the table from schema.sql, keeping every row. */
+/** Older databases don't allow 'tagging' or 'area_change' suggestions; rebuild the table from schema.sql, keeping every row. */
 function migrateSuggestionKinds(database, schema) {
   const row = database.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'suggestions'").get();
-  if (!row || row.sql.includes("'tagging'")) return;
+  if (!row || row.sql.includes("'area_change'")) return;
   const columns = 'id, kind, conference_id, payload, source, evidence, fingerprint, status, created_by, created_at, resolved_by, resolved_at';
   database.transaction(() => {
     database.exec(`
