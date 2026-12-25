@@ -18,6 +18,7 @@ const UNSET_AREA = '未設定';
 let areaDefaultChecked = true;
 const areaDecisions = new Map();
 let renderedAreaKey = null;
+let renamingArea = null; // the area whose name is being edited
 
 const splitAreas = (value) =>
   String(value || '')
@@ -55,17 +56,21 @@ function renderAreaFilter() {
   // With no areas at all there is nothing to choose between
   const choices = areas.length ? [...areas, UNSET_AREA] : [];
   filter.hidden = !choices.length && areaDefaultChecked;
-  const key = JSON.stringify(choices);
-  if (key !== renderedAreaKey) {
-    // Only rebuild when the list changes, so live updates don't take focus away
+  const key = JSON.stringify([!!currentUser, choices]);
+  if (key !== renderedAreaKey && renamingArea === null) {
+    // Only rebuild when the list changes, so live updates don't take focus away (nor a name being typed)
     renderedAreaKey = key;
     options.innerHTML = choices
       .map(
-        (area) => `<label class="area-option"><input type="checkbox" data-area="${escapeHtml(area)}" /> ${escapeHtml(area)}</label>`
+        (area) => `<div class="area-row"><label class="area-option"><input type="checkbox" data-area="${escapeHtml(area)}" /> ${escapeHtml(area)}</label>${
+          currentUser && area !== UNSET_AREA
+            ? `<button type="button" class="btn btn-ghost btn-sm area-rename" data-rename="${escapeHtml(area)}" aria-label="「${escapeHtml(area)}」を改名">改名</button>`
+            : ''
+        }</div>`
       )
       .join('');
   }
-  options.querySelectorAll('input').forEach((input) => {
+  options.querySelectorAll('input[data-area]').forEach((input) => {
     input.checked = isAreaChecked(input.dataset.area);
   });
 }
@@ -74,7 +79,7 @@ function renderAreaFilter() {
 function syncAreaParam() {
   const params = new URLSearchParams(location.search);
   params.delete('areas');
-  const choices = [...document.querySelectorAll('#area-options input')].map((i) => i.dataset.area);
+  const choices = [...document.querySelectorAll('#area-options input[data-area]')].map((i) => i.dataset.area);
   const checked = choices.filter(isAreaChecked);
   const parts = [...params.entries()].map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
   if (checked.length && checked.length < choices.length) {
@@ -87,9 +92,81 @@ function syncAreaParam() {
   }
 }
 
+/** Replace an area's row with a field for its new name. */
+function startAreaRename(area) {
+  if (renamingArea !== null) finishAreaRename();
+  // Found again by name: finishing another rename may have rebuilt the list
+  const row = [...document.querySelectorAll('#area-options .area-rename')].find((b) => b.dataset.rename === area)?.closest('.area-row');
+  if (!row) return;
+  renamingArea = area;
+  row.innerHTML = `<form class="area-rename-form">
+      <input type="text" maxlength="50" required aria-label="「${escapeHtml(area)}」の新しい名前" value="${escapeHtml(area)}" />
+      <button type="submit" class="btn btn-sm">保存</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-cancel>取消</button>
+      <span class="hint" role="status"></span>
+    </form>`;
+  const form = row.firstElementChild;
+  const input = form.querySelector('input');
+  const save = form.querySelector('[type=submit]');
+  const message = form.querySelector('[role=status]');
+  let mergeInto = null; // the existing area the user was asked about
+  input.focus();
+  input.select();
+  input.addEventListener('input', () => {
+    mergeInto = null;
+    save.textContent = '保存';
+    message.textContent = '';
+  });
+  form.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') finishAreaRename();
+  });
+  form.querySelector('[data-cancel]').addEventListener('click', finishAreaRename);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const to = input.value.trim();
+    if (to === area) return finishAreaRename();
+    save.disabled = input.disabled = true;
+    try {
+      await api('/api/conferences/areas/rename', { method: 'POST', body: { from: area, to, merge: mergeInto === to } });
+    } catch (err) {
+      save.disabled = input.disabled = false;
+      message.textContent = err.message;
+      if (err.status === 409) {
+        mergeInto = to;
+        save.textContent = '統合する';
+        message.textContent += `。「${area}」をこの分野に統合しますか？`;
+      }
+      return;
+    }
+    // Keep the selection: the new name is shown if the old one was
+    if (areaDecisions.has(area)) {
+      areaDecisions.set(to, areaDecisions.get(area) || (mergeInto === to && isAreaChecked(to)));
+      areaDecisions.delete(area);
+    }
+    try {
+      await loadConferences();
+    } catch (err) {
+      console.error(err);
+    }
+    finishAreaRename();
+    syncAreaParam();
+  });
+}
+
+function finishAreaRename() {
+  renamingArea = null;
+  renderedAreaKey = null;
+  renderAreaFilter();
+}
+
 function setupAreaFilter() {
   readAreaParam();
+  document.getElementById('area-options').addEventListener('click', (e) => {
+    const button = e.target.closest('[data-rename]');
+    if (button) startAreaRename(button.dataset.rename);
+  });
   document.getElementById('area-options').addEventListener('change', (e) => {
+    if (e.target.dataset.area === undefined) return; // a name being edited
     areaDecisions.set(e.target.dataset.area, e.target.checked);
     syncAreaParam();
     renderTables();
@@ -97,6 +174,7 @@ function setupAreaFilter() {
   const setAll = (checked) => {
     areaDefaultChecked = checked;
     areaDecisions.clear();
+    renamingArea = null;
     renderedAreaKey = null;
     renderAreaFilter();
     syncAreaParam();

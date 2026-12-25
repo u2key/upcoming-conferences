@@ -293,6 +293,48 @@ function areaChangeEffect({ areaFrom, areaTo, areaToIsNew }) {
   };
 }
 
+/**
+ * Rename an area in every record. A name already in use would merge the two,
+ * which can't be undone in one step, so that needs `merge`.
+ * @returns {number} how many records changed
+ */
+function renameArea({ from, to, merge = false }, userId) {
+  const known = new Set(conferences.listAreas().map((a) => a.area));
+  if (typeof from !== 'string' || !known.has(from)) throw failure('この分野は見つかりません', 404);
+  const name = conferences.normalizeAreas(typeof to === 'string' ? to : '');
+  if (!name) throw failure('新しい分野名を入力してください', 400);
+  if (name.includes(',')) throw failure('分野名にカンマや読点は使えません', 400);
+  if (name === from) throw failure('分野名が変わっていません', 400);
+  const exists = known.has(name);
+  if (exists && merge !== true) throw failure(`「${name}」は既にあります`, 409);
+  const count = getDb().transaction(() => {
+    const changed = conferences.replaceAreas([from], name, userId);
+    replaceAreasInPending([from], name);
+    renameInAreaChanges(from, name, exists);
+    return changed;
+  })();
+  changed('area-renamed');
+  return count;
+}
+
+/** Waiting area changes follow a new name; ones about an area that was merged into another no longer hold. */
+function renameInAreaChanges(from, to, merged) {
+  const db = getDb();
+  for (const row of db.prepare(`SELECT * FROM suggestions WHERE status = 'pending' AND kind = 'area_change'`).all()) {
+    const { fields } = JSON.parse(row.payload);
+    if (!namesIn(fields).some((name) => name === from || name === to)) continue;
+    if (merged || fields.areaTo === to) {
+      // Merged areas, or a name the change was going to introduce: ask again rather than guess
+      if (merged && !namesIn(fields).includes(from)) continue;
+      db.prepare(`UPDATE suggestions SET status = 'dismissed', resolved_at = datetime('now') WHERE id = ?`).run(row.id);
+      continue;
+    }
+    const swap = (name) => (name === from ? to : name);
+    const next = { fields: { ...fields, areaFrom: fields.areaFrom.map(swap).sort(), areaTo: swap(fields.areaTo) } };
+    db.prepare('UPDATE suggestions SET payload = ?, fingerprint = ? WHERE id = ?').run(JSON.stringify(next), fingerprintOf(row.kind, null, next), row.id);
+  }
+}
+
 /** Waiting suggestions that name replaced areas follow the change, so applying them later doesn't bring the old names back. */
 function replaceAreasInPending(from, to) {
   const db = getDb();
@@ -531,6 +573,7 @@ module.exports = {
   fromText,
   suggestTagging,
   suggestAreaChanges,
+  renameArea,
   listPending,
   getById,
   apply,

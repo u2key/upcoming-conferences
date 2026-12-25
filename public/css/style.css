@@ -843,9 +843,37 @@ table.hidden-list td.actions .btn { margin: 0.1rem 0; }
 }
 .area-options {
   display: flex;
+  flex-direction: column;
+  flex-basis: 100%;
+  gap: 0.15rem;
+}
+.area-row {
+  display: flex;
   flex-wrap: wrap;
-  gap: 0.25rem 0.9rem;
-  margin-right: auto;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 1.9rem;
+}
+.area-rename {
+  padding: 0.1rem 0.5rem;
+  font-size: 0.75rem;
+}
+.area-rename-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.area-rename-form input {
+  width: 16rem;
+  max-width: 100%;
+  padding: 0.25rem 0.5rem;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }
 .area-option {
   display: inline-flex;

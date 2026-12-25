@@ -2,6 +2,7 @@
 
 const express = require('express');
 const conferences = require('../services/conferences');
+const suggestions = require('../services/suggestions');
 const { buildCalendar } = require('../services/calendar');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 
@@ -206,6 +207,20 @@ router.post('/', requireAuth, (req, res) => {
     const conf = conferences.create(req.body || {}, req.user.id);
     emitUpdate('create', conf);
     res.status(201).json({ conference: conf });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/conferences/areas/rename — body: { from, to, merge }. Renames an area in every record.
+ * 409 when `to` is already in use, unless merge is true.
+ */
+router.post('/areas/rename', requireAuth, (req, res) => {
+  try {
+    const count = suggestions.renameArea(req.body || {}, req.user.id);
+    emitUpdate('update', null);
+    res.json({ ok: true, count });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }

@@ -860,6 +860,42 @@ describe('suggestions', () => {
     }
   });
 
+  it('lets editors rename an area everywhere, merging only when told to', async () => {
+    const editor = (await request('POST', '/api/auth/login', { body: { username: 'ed', password: 'password1' } })).cookie;
+    const conferences = require('../src/services/conferences');
+    const suggestions = require('../src/services/suggestions');
+    const db = getDb();
+    const areasOf = (c) => conferences.getById(c.id).areas;
+    const hidden = await add({ name: 'Rename 2026', tag: 'rename', areas: ['改名前', '別分野'] });
+    const shown = await add({ name: 'Rename 2027', tag: 'rename' });
+    await request('POST', `/api/conferences/${hidden.id}/hide`, { cookie: admin });
+    const text = suggestions.suggestFromProposal(proposal({ name: 'Rename X 2099', start_date: '2099-01-01', areas: ['改名前'] }), { kind: 'text' });
+    const store = (fields) =>
+      Number(db.prepare(`INSERT INTO suggestions (kind, payload, fingerprint) VALUES ('area_change', ?, ?)`).run(JSON.stringify({ fields }), JSON.stringify(fields)).lastInsertRowid);
+    const change = store({ areaFrom: ['改名前'], areaTo: '別分野', areaToIsNew: false });
+    const rename = (body, cookie = editor) => request('POST', '/api/conferences/areas/rename', { cookie, body });
+
+    assert.equal((await rename({ from: '改名前', to: 'x' }, null)).status, 401);
+    assert.equal((await rename({ from: 'ない分野', to: 'x' })).status, 404);
+    for (const to of ['', ' ', 'a,b', 'a、b', '未設定', '改名前', 'x'.repeat(51), null, ['x']]) {
+      assert.equal((await rename({ from: '改名前', to })).status, 400, JSON.stringify(to));
+    }
+    assert.equal((await rename({ from: '改名前', to: '別分野' })).status, 409);
+    assert.deepEqual(areasOf(shown), ['改名前', '別分野']);
+
+    const done = await rename({ from: '改名前', to: ' 改名後 ' });
+    assert.deepEqual(done.json, { ok: true, count: 2 });
+    for (const c of [hidden, shown]) assert.deepEqual(areasOf(c), ['改名後', '別分野']);
+    assert.equal(db.prepare(`SELECT action FROM operation_logs WHERE conference_id = ? ORDER BY id DESC LIMIT 1`).get(hidden.id).action, 'update');
+    assert.deepEqual(suggestions.getById(text.id).fields.areas, ['改名後']);
+    assert.deepEqual(suggestions.getById(change).fields.areaFrom, ['改名後'], 'a waiting change follows the name');
+
+    assert.equal((await rename({ from: '改名後', to: '別分野', merge: true })).status, 200);
+    assert.deepEqual(areasOf(shown), ['別分野']);
+    assert.equal(suggestions.getById(change).status, 'dismissed', 'already merged by hand');
+    await request('POST', `/api/suggestions/${text.id}/dismiss`, { cookie: admin });
+  });
+
   it('keeps the daily check within its AI budget, rotating through pages', async () => {
     getDb().prepare('DELETE FROM page_checks').run();
     for (const c of (await request('GET', '/api/conferences', { cookie: admin })).json.conferences) {
